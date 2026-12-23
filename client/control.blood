@@ -37,7 +37,7 @@ pub fn exchange(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, move c
     loop {
         let event = try { rx.recv()? } catch { std.sync.ChannelClosed {} => return .None }
         match move event {
-            .Answer { result } => return .Some(result)
+            .Answer { result } | .Snapshot { result } => return .Some(result)
             .Stopped { .. } => return .None
             .GoogleVisit { .. } | .GoogleConfirm { .. } | .MicrosoftVisit { .. } | .MicrosoftConfirm { .. } |
             .WarmImages { .. } | .Sessions { .. } | .Expired { .. } | .WakeAt { .. } | .IdleNudge | .Checked { .. } | .Notice { .. } | .Ready => ()
