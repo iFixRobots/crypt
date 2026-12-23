@@ -992,13 +992,16 @@ fn wire_reader(mut s: Shell, key: Key, page: std.json.Value, packed: std.json.Va
     s.reader.loading = false
     // A long conversation's end: the earlier messages already here stay above it, and unread
     // mail its first page held counts as this opening's.
-    if rh_landed(mut s, mut messages, page) { unread = true }
+    if rh_landed(mut s, mut messages, page) {
+        unread = true
+        if s.reader.before_mark { s.reader.had_unread = true }
+    }
     s.reader.messages = move messages
     let n = s.reader.messages.len()
     if s.reader.msg_cursor >= n.to_i64() {
         s.reader.msg_cursor = if n == 0 { -1 } else { (n - 1).to_i64() }
     }
-    if s.reader.first_new < 0 {
+    if !s.reader.before_mark && s.reader.first_new < 0 {
         for i in 0..n {
             if s.reader.messages[i].unread { s.reader.first_new = i.to_i64(); break }
         }
@@ -1020,6 +1023,10 @@ fn wire_reader(mut s: Shell, key: Key, page: std.json.Value, packed: std.json.Va
         return true
     }
     s.reader.fault = ""
+    if s.reader.before_mark {
+        rh_bodies(mut s, data)
+        return true
+    }
     if !s.reader.restored && s.reader.messages[n - 1].state == TextState.NotFetched && s.reader.messages[n - 1].fetch_tries == 0 {
         red_fetch(mut s, n - 1)
     }
