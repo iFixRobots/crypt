@@ -413,6 +413,7 @@ pub enum IntentOutcome {
 pub struct Moved {
     key: str = ""
     uid: u32 = 0
+    flags: Option<SyncSeen> = .None
 }
 
 /// Where an intent stands.

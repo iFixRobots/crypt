@@ -125,6 +125,11 @@ pub fn ImapPeek.step(mut f: ImapPeek, mut s: ImapSession) -> Option<Vec<ImapSeen
 /// never a body or a flag change. `place.mailbox` must be a selectable folder of the link's
 /// listing (`.Gone` otherwise); a mailbox in another UIDVALIDITY fails `.InvalidCheckpoint`.
 pub fn ImapLink.peek(mut l: ImapLink, place: ImapPlace, uids: Vec<u32>) -> Vec<ImapSeen> needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    l.peek_while(place, uids, |_now: u64| -> bool { true })?
+}
+
+pub fn ImapLink.peek_while(mut l: ImapLink, place: ImapPlace, uids: Vec<u32>, proceed: |u64| -> bool)
+    -> Vec<ImapSeen> needs { MailWire, std.sys.Clock } fails { ProviderError } {
     if !l.alive() { fail imapd_cause(l) }
     if !imap_query_folder(l.folders, place.mailbox) { fail .Gone }
     let by: u64 = wire_deadline(std.sys.Clock.now(), l.wire.total_ms)
@@ -137,7 +142,7 @@ pub fn ImapLink.peek(mut l: ImapLink, place: ImapPlace, uids: Vec<u32>) -> Vec<I
         }
         match move step {
             .Some(rows) => break rows,
-            .None => imapd_turn(mut l, by),
+            .None => imapd_turn_while(mut l, by, proceed),
         }
     }
 }

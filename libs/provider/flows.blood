@@ -701,6 +701,7 @@ pub struct ImapApply {
     outcome: Outcome = .Denied
     copied: Vec<ImapMoved> = []
     copied_validity: u32 = 0
+    source_flags: Vec<ImapSeen> = []
 }
 
 /// `uids` are the targets in `place`. For `Move`, `Mutation.Move.to` is the destination
@@ -752,6 +753,7 @@ fn imapf_apply_write(mut f: ImapApply, mut s: ImapSession, done: ImapDone) -> bo
         }
         f.gone = gone
         f.todo = here
+        f.source_flags = move present
     } else {
         let plan: ImapFlagPlan = imap_flag_plan(f.uids, present, f.mutation)?
         let .Some(todo) = imap_set_expand(plan.todo, IMAP_APPLY_MAX) else { fail .Limit }
@@ -819,7 +821,11 @@ fn imapf_apply_results(mut f: ImapApply) -> Vec<TargetResult> {
             for pair in f.copied {
                 if pair.from == uid { replacement = .Some(imap_key(f.to_key, f.copied_validity, pair.to)) }
             }
-            out.push(TargetResult { key, outcome: f.outcome, replacement })
+            let moved_from: Option<ImapSeen> = .None
+            if replacement is .Some(_) {
+                for row in f.source_flags { if row.uid == uid { moved_from = .Some(row) } }
+            }
+            out.push(TargetResult { key, outcome: f.outcome, replacement, moved_from })
         }
     }
     out
