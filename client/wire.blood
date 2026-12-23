@@ -2100,6 +2100,10 @@ pub fn wire_deliver(mut s: Shell, result: str) {
     let .Some(pending) = s.net.flying else { return }
     let r = pending.clone()
     s.net.flying = .None
+    wire_finish(mut s, r, result)
+}
+
+fn wire_finish(mut s: Shell, r: Req, result: str) {
     s.net.answered += 1
     if wire_retired(mut s, r) { return }
     // A message's original can be megabytes of base64: it is read where it lies, for the one

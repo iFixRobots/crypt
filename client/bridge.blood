@@ -48,6 +48,7 @@ pub enum MailEvent {
     Ready
     Sessions { online: bool, authorized: Vec<str>, incoming: Vec<str>, writable: Vec<str>, signed: Vec<str>, blocked: Vec<str> }
     Answer { result: str }
+    Snapshot { result: str }
     Checked { result: str }
     Notice { frame: str }
     GoogleVisit { ticket: u64, url: str }
@@ -522,12 +523,12 @@ pub fn serve_read_snapshot(path: str, rx: std.sync.Channel<Work>, tx: std.sync.S
     }
     defer { sqlite.Db.close(move db) ?? () }
     let first_res = local_command(mut db, first_json)
-    if !emit_mail(tx, host, .Answer { result: first_res }) { return }
+    if !emit_mail(tx, host, .Snapshot { result: first_res }) { return }
     loop {
         let work = try { rx.recv()? } catch { std.sync.ChannelClosed {} => break }
         let .Command { json } = move work else { break }
         let result = local_command(mut db, json)
-        if !emit_mail(tx, host, .Answer { result }) { break }
+        if !emit_mail(tx, host, .Snapshot { result }) { break }
     }
 }
 

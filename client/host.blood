@@ -1,11 +1,12 @@
 namespace crypt
 
-/// One request is in flight at a time. A reply always belongs to the request
-/// the shell popped, even if a view changed or an event arrived in between.
+/// The local snapshot worker can answer a reader while the mail worker is busy.
 struct Pump {
     wake_at: u64 = 0
     ready: bool = false
     ro_open: bool = true
+    ro_ready: bool = false
+    reader: Option<Req> = .None
     resuming: bool = false
     checking: bool = false
     waiting: bool = false
@@ -94,6 +95,16 @@ priv fn receive_mail(mut p: Pump, mut s: Shell, event: MailEvent) needs { Native
             if ok == "Changed" { red_refresh(mut s) }
             else if ok == "NoChange" { request(mut s, .Directory) }
         }
+        .Snapshot { result } => {
+            p.ro_ready = true
+            if p.reader is .Some(r) {
+                wire_finish(mut s, r, result)
+                p.reader = .None
+            } else {
+                p.waiting = false
+                deliver(mut s, result)
+            }
+        }
         .Answer { result } => {
             p.waiting = false
             if p.resuming {
@@ -122,6 +133,39 @@ priv fn receive_mail(mut p: Pump, mut s: Shell, event: MailEvent) needs { Native
             p.checking = false
             if !p.waiting && s.net.queue.len() == 0 { notice(mut s, "{\"type\":\"stopped\"}") }
         }
+    }
+}
+
+priv fn reader_can_pass(kind: ReqKind, key: Key) -> bool {
+    match kind {
+        .Directory | .CheckMail | .Foreground { .. } | .Network { .. } | .InboxCheck { .. } | .Pictures { .. } => true
+        // Opening the previous conversation may have queued its automatic mark-read.
+        .Mail { key: other, verb: .Read { on: true }, ticket: 0 } => !other.same(key)
+        _ => false
+    }
+}
+
+/// Until the first snapshot succeeds the worker may forward everything to the mail
+/// queue. Only overlap requests once the two replies can be told apart.
+priv fn pump_reader(mut p: Pump, mut s: Shell, ro_tx: std.sync.Sink<Work>) {
+    if !p.ro_ready || !p.ro_open || !s.reader.loading { return }
+    let .Some(active) = s.net.flying else { return }
+    if !reader_can_pass(active.kind, s.reader.key) { return }
+    for pick in 0..s.net.queue.len() {
+        let r = s.net.queue[pick]
+        if r.kind is .View { keep: true, .. } || reader_can_pass(r.kind, s.reader.key) { continue }
+        if !(r.kind is .Reader { .. }) { return }
+        if r.epoch != s.reader.epoch { continue }
+        let json = wire_command(s, r)
+        match ro_tx.try_send(Work.Command { json }) {
+            .Ok(_) => {
+                p.reader = .Some(s.net.queue.remove(pick) ?? Req {})
+                s.net.sent += 1
+            }
+            .Err(.Closed) => p.ro_open = false
+            .Err(.Full) => ()
+        }
+        return
     }
 }
 
@@ -168,6 +212,11 @@ fn pump(mut p: Pump, mut s: Shell, mut w: ui.slab.Window<Act>, tx: std.sync.Sink
             let ev = try { rx.recv()? } catch { std.sync.ChannelClosed {} => return false }
             receive_mail(mut p, mut s, ev)
             continue
+        }
+        if p.reader is .Some(r) {
+            if p.fault == "" { return true }
+            wire_finish(mut s, r, "{\"err\":${std.json.encode(p.fault)}}")
+            p.reader = .None
         }
         if !p.waiting {
             // An attachment's move that no longer fits the draft as it stands is put away
@@ -283,7 +332,10 @@ fn pump(mut p: Pump, mut s: Shell, mut w: ui.slab.Window<Act>, tx: std.sync.Sink
             if blocking { return false }
             continue
         }
-        if !blocking { return true }
+        if !blocking {
+            pump_reader(mut p, mut s, ro_tx)
+            return true
+        }
         let event = try { rx.recv()? } catch { std.sync.ChannelClosed {} => return false }
         receive_mail(mut p, mut s, event)
         w.invalidate()
