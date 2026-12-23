@@ -148,7 +148,10 @@ priv fn pump_try_initial_pull(mut p: Pump, mut s: Shell, tx: std.sync.Sink<Work>
 
 priv fn reader_can_pass(kind: ReqKind, key: Key) -> bool {
     match kind {
-        .Directory | .CheckMail | .CheckAccount { .. } | .Foreground { .. } | .Network { .. } | .InboxCheck { .. } | .Pictures { .. } => true
+        .Directory | .CheckMail | .CheckAccount { .. } | .Foreground { .. } | .Network { .. } | .InboxCheck { .. }
+        | .FolderRead { .. } | .Pictures { .. } | .Quiet { ask: .Lists } | .Beacon { .. }
+        | .Find { ask: .Tabs } => true
+        .Hydrate { key: other, .. } => !other.same(key)
         // Opening the previous conversation may have queued its automatic mark-read.
         .Mail { key: other, verb: .Read { on: true }, ticket: 0 } => !other.same(key)
         _ => false

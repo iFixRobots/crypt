@@ -1,7 +1,8 @@
 /// The request side of the service's command contract (docs/api.md of the Rust app): a FIFO of
 /// requests with one in flight, each command written as it is sent, each answer read into the
 /// model, and the service's own frames (`notice`, `outgoing`, `draft`, `stopped`…).
-/// The interface carries no request ids: one request owns the next answer. Navigation retires
+/// The service carries no request ids. The desktop can also deliver a local reader
+/// snapshot separately while a background request owns the next answer. Navigation retires
 /// the reads of the place or conversation that was left, never a change or a draft's save.
 namespace crypt
 fn wire_epoch(s: Shell, kind: ReqKind) -> u64 {
