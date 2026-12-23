@@ -171,11 +171,12 @@ fn imap_release_unused(mut db: sqlite.Db, mut sched: AutoSync, pool: ImapPool, w
     }
 }
 
-priv fn imap_connect_job(login: SignIn) -> provider.ImapLink
+priv fn imap_connect_job(login: SignIn, jobs: std.sync.Channel<ImapJob>, commands: std.sync.Channel<Work>) -> provider.ImapLink
     needs { provider.MailWire, std.sys.Clock } fails { provider.ProviderError } {
     let server = provider.MailServer { host: login.host.clone(), port: login.port }
     let auth = login_auth(login.username, login.secret, login.oauth)
-    provider.imap_open(server, auth, autosync_wire_limits(), provider.ImapLimits {})?
+    provider.imap_open_while(server, auth, autosync_wire_limits(), provider.ImapLimits {},
+        |now: u64| -> bool { imap_continue(login, jobs, commands, now) })?
 }
 
 priv fn imap_notify(done: std.sync.Channel<ImapResult>, commands: std.sync.Channel<Work>, move result: ImapResult) -> bool {
@@ -206,17 +207,17 @@ priv fn imap_permitted(login: SignIn, jobs: std.sync.Channel<ImapJob>, commands:
     !commands.is_closed() && jobs.len() == 0 && imap_session_live(login)
 }
 
+priv fn imap_continue(login: SignIn, jobs: std.sync.Channel<ImapJob>, commands: std.sync.Channel<Work>, now: u64) -> bool {
+    !commands.is_closed() && jobs.len() == 0 && (login.expires_ns == 0 || now < login.expires_ns)
+}
+
 priv fn imap_command(mut link: provider.ImapLink, ops: Vec<post.Intent>, login: SignIn,
                      jobs: std.sync.Channel<ImapJob>, commands: std.sync.Channel<Work>) -> ImapAnswer
     needs { provider.MailWire, std.sys.Clock, std.sys.Time } {
     try {
         let flow = imap_plan(ops)?
-        let by = provider.wire_deadline(std.sys.Clock.now(), autosync_wire_limits().total_ms)
-        loop {
-            if link.apply_turn(mut flow, by, imap_permitted(login, jobs, commands))? is .Some(answers) {
-                return ImapAnswer { answers: move answers }
-            }
-        }
+        let answers = link.apply_while(mut flow, |now: u64| -> bool { imap_continue(login, jobs, commands, now) })?
+        ImapAnswer { answers }
     } catch { err => imap_failure(err) }
 }
 
@@ -227,7 +228,7 @@ priv fn imap_write_job(login: SignIn, mut batch: Vec<post.Intent>, jobs: std.syn
     needs { provider.MailWire, std.sys.Clock, std.sys.Time, std.sys.Sleep } {
     let link = try {
         if !imap_permitted(login, jobs, commands) { fail provider.ProviderError.Offline }
-        imap_connect_job(login)?
+        imap_connect_job(login, jobs, commands)?
     } catch {
         err => {
             let answer = ImapAnswer { failed: .Some(.NotSent), refused_login: err is .Authorization }
@@ -261,12 +262,13 @@ priv fn imap_read_job(login: SignIn, checkpoint: str, known: Vec<provider.ImapSe
                       jobs: std.sync.Channel<ImapJob>, commands: std.sync.Channel<Work>)
     -> ImapPage needs { provider.MailWire, std.sys.Clock, std.sys.Time } fails { provider.ProviderError } {
     if !imap_permitted(login, jobs, commands) { fail .Offline }
-    let link = imap_connect_job(login)?
+    let link = imap_connect_job(login, jobs, commands)?
     defer provider.ImapLink.close(move link)
     let (places, selected, name) = imap_places(link, login)?
     if selected != login_place(login) { fail .InvalidCheckpoint }
     if !imap_permitted(login, jobs, commands) { fail .Offline }
-    let pulled = link.sync(name, selected, checkpoint, known)?
+    let pulled = link.sync_while(name, selected, checkpoint, known,
+        |now: u64| -> bool { imap_continue(login, jobs, commands, now) })?
     if pulled.reset || pulled.validity == 0 { fail .InvalidCheckpoint }
     let place = provider.ImapPlace { key: selected.clone(), mailbox: name, validity: pulled.validity }
     let batch = post.SyncBatch { account: login.account.clone(), place: selected, validity: pulled.validity }
@@ -281,7 +283,8 @@ priv fn imap_read_job(login: SignIn, checkpoint: str, known: Vec<provider.ImapSe
                     (fetched != 0 && std.sys.Clock.now() - start >= 2_000_000_000) {
                     return ImapPage { places, batch }
                 }
-                let item = imap_item(mut link, place, key, mut size)?
+                let item = imap_item_while(mut link, place, key, mut size,
+                    |now: u64| -> bool { imap_continue(login, jobs, commands, now) })?
                 batch.items.push(move item)
                 fetched += 1
             }
