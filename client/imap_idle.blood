@@ -195,7 +195,8 @@ priv fn idle_run_once(spec: IdleSpec, cmd_rx: std.sync.Channel<IdleCmd>, mut pen
     let auth = login_auth(spec.username, spec.secret, spec.oauth)
     let wire = provider.WireLimits { connect_ms: 10_000, write_ms: 15_000, idle_ms: 20_000, total_ms: 40_000 }
     let link = try {
-        provider.imap_open(server, auth, wire, provider.ImapLimits {})?
+        provider.imap_open_while(server, auth, wire, provider.ImapLimits {},
+            |_now: u64| -> bool { !cmd_rx.is_closed() && cmd_rx.len() == 0 })?
     } catch {
         provider.ProviderError.Authorization => return .Park
         provider.ProviderError.Refused | provider.ProviderError.Limit => return .Throttled

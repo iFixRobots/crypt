@@ -108,9 +108,14 @@ fn skip_visited(mut keys: Vec<str>, key: str) {
 /// fails the pull and keeps the previous complete checkpoint.
 fn imap_item(mut link: provider.ImapLink, place: provider.ImapPlace, key: str, mut size: u64)
     -> post.SyncItem needs { provider.MailWire, std.sys.Clock } fails { provider.ProviderError } {
+    imap_item_while(mut link, place, key, mut size, |_now: u64| -> bool { true })?
+}
+
+fn imap_item_while(mut link: provider.ImapLink, place: provider.ImapPlace, key: str, mut size: u64, proceed: |u64| -> bool)
+    -> post.SyncItem needs { provider.MailWire, std.sys.Clock } fails { provider.ProviderError } {
     let .Some(parts) = provider.imap_key_parts(key) else { fail .Protocol }
     if parts.validity != place.validity || parts.mailbox_key != place.key { fail .Protocol }
-    let raw = try { link.read(place, parts.uid, RAW_LIMIT)? } catch {
+    let raw = try { link.read_while(place, parts.uid, RAW_LIMIT, proceed)? } catch {
         provider.ProviderError.Gone => return .Removed(key.clone())
         provider.ProviderError.Limit => return .Unreadable { key: key.clone(), large: true }
         _ => ?
