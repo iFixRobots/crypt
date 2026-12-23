@@ -210,7 +210,8 @@ priv fn idle_run_once(spec: IdleSpec, cmd_rx: std.sync.Channel<IdleCmd>, mut pen
 
     let mailbox = idle_pick_folder(link, spec.folder)
     let selected = try {
-        let _ = link.select_readonly(mailbox)?
+        let _ = link.select_readonly_while(mailbox,
+            |_now: u64| -> bool { !cmd_rx.is_closed() && cmd_rx.len() == 0 })?
         true
     } catch {
         provider.ProviderError.Authorization => return .Park
@@ -224,7 +225,7 @@ priv fn idle_run_once(spec: IdleSpec, cmd_rx: std.sync.Channel<IdleCmd>, mut pen
     let outcome: IdleStop = loop {
         if idle_poll_cmd(cmd_rx, mut pending) { break .Interrupted }
         let entered = try {
-            link.idle_begin()?
+            link.idle_begin_while(|_now: u64| -> bool { !cmd_rx.is_closed() && cmd_rx.len() == 0 })?
             true
         } catch {
             provider.ProviderError.Unsupported => break .Park

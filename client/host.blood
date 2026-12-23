@@ -233,7 +233,10 @@ fn pump(mut p: Pump, mut s: Shell, mut w: ui.slab.Window<Act>, tx: std.sync.Sink
             continue
         }
         if p.reader is .Some(r) {
-            if p.fault == "" { return true }
+            if p.fault == "" {
+                if !blocking { pump_incoming(mut p, mut s, tx) }
+                return true
+            }
             wire_finish(mut s, r, "{\"err\":${std.json.encode(p.fault)}}")
             p.reader = .None
         }
