@@ -187,11 +187,9 @@ priv fn imap_write_result(account: str, move ops: Vec<post.Intent>, move answer:
 
 /// Preparation carries no targets. The owner must still check rights, Undo
 /// deadlines and ordering and durably claim each successive UID command.
-priv fn imap_write_job(login: SignIn, move ops: Vec<post.Intent>, jobs: std.sync.Channel<ImapJob>,
+priv fn imap_write_job(login: SignIn, mut batch: Vec<post.Intent>, jobs: std.sync.Channel<ImapJob>,
                        done: std.sync.Channel<ImapResult>, commands: std.sync.Channel<Work>) -> Option<ImapJob>
     needs { provider.MailWire, std.sys.Clock, std.sys.Time, std.sys.Sleep } {
-    let batch: Vec<post.Intent> = []
-    batch = move ops
     let link = try {
         if commands.is_closed() || !imap_session_live(login) { fail provider.ProviderError.Offline }
         imap_connect_job(login)?
@@ -211,18 +209,14 @@ priv fn imap_write_job(login: SignIn, move ops: Vec<post.Intent>, jobs: std.sync
         let result = imap_write_result(login.account, std.mem.replace(mut batch, []), move answer, ready)
         if !imap_notify(done, commands, move result) || !ready { return .None }
         let by = std.sys.Clock.now() + IMAP_STANDBY_MS * 1_000_000
-        let job = loop {
-            if commands.is_closed() || std.sys.Clock.now() >= by || !imap_session_live(login) { return .None }
-            let received = jobs.try_recv()
-            match move received {
-                .Ok(j) => break j
-                .Err(.Closed) => return .None
-                .Err(.Empty) => std.sys.Sleep.sleep(50_000_000)
-            }
+        while jobs.len() == 0 {
+            if commands.is_closed() || jobs.is_closed() || std.sys.Clock.now() >= by || !imap_session_live(login) { return .None }
+            std.sys.Sleep.sleep(50_000_000)
         }
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return .None }
         if !(job is .Write { login: next, .. } && imap_same_login(login, next)) { return .Some(move job) }
         let .Write { ops: fresh, .. } = move job else { return .None }
-        batch = move fresh
+        std.mem.swap(mut batch, mut fresh)
     }
 }
 
@@ -275,9 +269,12 @@ fn imap_worker(jobs: std.sync.Channel<ImapJob>, done: std.sync.Channel<ImapResul
         }
         match move job {
             .Release => ()
-            .Prepare { login } => pending = imap_write_job(login, [], jobs, done, commands)
+            .Prepare { login } => {
+                let empty: Vec<post.Intent> = []
+                pending = imap_write_job(login, mut empty, jobs, done, commands)
+            }
             .Write { login, ops } => {
-                pending = imap_write_job(login, move ops, jobs, done, commands)
+                pending = imap_write_job(login, mut ops, jobs, done, commands)
             }
             .Read { login, checkpoint, known } => {
                 let page: Result<ImapPage, str> = try {
