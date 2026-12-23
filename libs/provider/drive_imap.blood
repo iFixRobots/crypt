@@ -231,6 +231,37 @@ pub fn ImapLink.folders(l: ImapLink) -> Vec<ImapFolder> {
     l.folders.clone()
 }
 
+pub fn ImapLink.idle_grew(l: ImapLink) -> bool {
+    l.session.idle_growth
+}
+
+/// Look only for new UIDs on the examined IDLE mailbox. A range ending
+/// in * can return the old last UID even when no new mail exists.
+pub fn ImapLink.arrivals_while(mut l: ImapLink, place: ImapPlace, high: u32, proceed: |u64| -> bool)
+    -> Vec<u32> needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    if !l.alive() { fail imapd_cause(l) }
+    if place.validity == 0 || high >= IMAP_STAR - 1 { fail .InvalidCheckpoint }
+    let .Some(selected) = l.session.mailbox() else { fail .Offline }
+    if !selected.read_only || selected.name != place.mailbox || selected.validity != place.validity ||
+        selected.uid_not_sticky { fail .InvalidCheckpoint }
+    let by = wire_deadline(std.sys.Clock.now(), l.wire.total_ms)
+    l.session.uid_fetch_flags(imapf_epoch(place), [ImapRange { lo: high + 1, hi: IMAP_STAR }], 0)?
+    loop {
+        if l.session.poll() is .Some(done) {
+            done.check()?
+            let ids: Vec<u32> = []
+            for row in done.fetched {
+                if row.uid is .Some(uid) && uid > high && uid < IMAP_STAR { ids.push(uid) }
+            }
+            ids.sort()
+            ids.dedup()
+            return ids
+        }
+        if !l.session.busy() { fail imapd_cause(l) }
+        imapd_turn_while(mut l, by, proceed)
+    }
+}
+
 /// Refresh and replace the link's folder listing.
 pub fn ImapLink.list(mut l: ImapLink) -> Vec<ImapFolder> needs { MailWire, std.sys.Clock } fails { ProviderError } {
     if !l.alive() { fail imapd_cause(l) }
@@ -431,10 +462,14 @@ pub fn ImapLink.idle_poll(mut l: ImapLink, wait_ms: u64) -> ImapIdleEvent
 
 /// Terminate an active `IDLE` with untagged `DONE\r\n` and await its tagged completion.
 pub fn ImapLink.idle_end(mut l: ImapLink) needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    l.idle_end_while(|_now: u64| -> bool { true })?
+}
+
+pub fn ImapLink.idle_end_while(mut l: ImapLink, proceed: |u64| -> bool) needs { MailWire, std.sys.Clock } fails { ProviderError } {
     if !l.alive() || !l.session.in_idle() { return }
     l.session.end_idle()?
     let by: u64 = wire_deadline(std.sys.Clock.now(), 10_000)
-    imapd_await_ok(mut l, by)?
+    imapd_await_while(mut l, by, proceed)?
 }
 
 fn imapd_logout(mut l: ImapLink) needs { MailWire, std.sys.Clock } {

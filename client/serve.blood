@@ -126,7 +126,7 @@ priv fn server_owner(path: str, demo: bool, auto_online: bool, offline: bool, in
     if replies.send(depot.Reply { result: move first, wake_at: due }) is .Err(_) { return }
     loop {
         let command = try { commands.recv()? } catch { std.sync.ChannelClosed {} => break }
-        let _ = idle_drain(idle_ev, mut sched, wall_ms())
+        let _ = idle_drain(idle_ev, mut idle_state, mut sched, wall_ms())
         if command.hook is .Some(_) {
             let .Some(hreq) = std.mem.replace(mut command.hook, .None) else { continue }
             let hdir = if hooks_dir.len() > 0 { hooks_dir.clone() } else { profile_dir.clone() }
@@ -146,7 +146,7 @@ priv fn server_owner(path: str, demo: bool, auto_online: bool, offline: bool, in
         }
         let reply = service_result(mut db, mut logins, mut sched, mut compat, profile_dir, demo, mut run, mut probe, command)?
         if !demo { kc_on_command_done(mut db, profile_dir, command.command, reply.result) }
-        let _ = idle_drain(idle_ev, mut sched, wall_ms())
+        let _ = idle_drain(idle_ev, mut idle_state, mut sched, wall_ms())
         let end_path = post.path_state(mut db)?
         idle_reconcile(mut idle_state, idle_ctl, logins, sched.enabled && !demo && !offline && end_path.path != "Offline" && !end_path.limited())
         due = autosync_next_wake(mut db, logins, sched, next_mail(mut db, mut age)?)?

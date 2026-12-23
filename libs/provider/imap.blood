@@ -42,6 +42,7 @@ pub struct ImapSession {
     finished: Vec<ImapDone> = []
     /// RFC 2177 IDLE: mailbox activity was seen and not yet reported by `idle_changed`.
     idle_news: bool = false
+    idle_growth: bool = false
 }
 
 /// A session awaiting the server's greeting. `secure`: the transport is already verified TLS
@@ -315,6 +316,7 @@ pub fn ImapSession.start_idle(mut s: ImapSession) fails { ProviderError } {
     if s.stage != .Selected { fail .Protocol }
     if !s.has_capability("IDLE") { fail .Unsupported }
     s.idle_news = false
+    s.idle_growth = false
     imapc_command(mut s, .Idle, "IDLE")
 }
 
@@ -544,6 +546,7 @@ fn imapc_reply(mut s: ImapSession, move response: ImapResponse) fails { Provider
         },
         .Exists(n) => {
             if !imapc_active(s, .Select) {
+                if s.in_idle() && n > s.selected.exists { s.idle_growth = true }
                 if s.stage == .Selected { s.selected.exists = n }
                 imapc_mark_idle_dirty(mut s)
                 return
