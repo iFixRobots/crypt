@@ -1,0 +1,32 @@
+name: Check desktop changes and emit Windows IR
+on:
+  push:
+    branches: [iFixRobots/crypt-win-verify]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-ir:
+    if: github.repository == 'iFixRobots/crypt'
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install the pinned upstream compiler
+        run: env -u GITHUB_REPOSITORY bash scripts/install-toolchain.sh
+      - name: Check types and ownership
+        run: ./scripts/b --all-errors check
+      - name: Compile for Windows x64
+        run: |
+          ./scripts/b --all-errors build crypt.main --release --target x86_64-pc-windows-msvc --emit-ir -o "$RUNNER_TEMP/ir"
+          COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/ir-win_x64.tar.gz" -C "$RUNNER_TEMP/ir" .
+          shasum -a 256 "$RUNNER_TEMP/ir-win_x64.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: windows-ir
+          path: ${{ runner.temp }}/ir-win_x64.tar.gz
+          retention-days: 1
+          if-no-files-found: error
