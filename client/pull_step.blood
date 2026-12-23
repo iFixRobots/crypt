@@ -156,16 +156,16 @@ priv fn active_pull_resume(mut active: ActivePull, mut parked: ParkedPulls, acco
 }
 
 /// Return true if `work` could conflict with an open background pull (account/session/network
-/// changes). Normal UI reads, triage writes, draft edits, and `ServiceAsk` never conflict.
+/// changes). Local reads, triage writes and draft edits do not conflict.
 pub fn active_pull_conflicts(active: ActivePull, parked: ParkedPulls, work: Work) -> bool {
     if active is .None && parked.empty() { return false }
     match work {
         .SignInImap { .. } | .SignInGoogle { .. } | .SignInMicrosoft { .. }
         | .MailboxChanges { .. } | .FolderRead { .. } | .Release { .. }
         | .UploadDraft { .. } | .Import { .. } | .DesktopCheck { .. } => true
-        .Command { json } => json.contains("\"RemoveAccount\"") || json.contains("\"SignOut\"")
-            || json.contains("\"CheckNow\"") || json.contains("\"Sync\"")
-            || json.contains("\"NetworkChanged\"")
+        .Command { json } => imap_command_barrier(json) is .Some(_) || json.contains("\"NetworkChanged\"")
+        .ServiceAsk { ask } => ask.resume != 0 || imap_command_barrier(ask.command) is .Some(_) ||
+            ask.command.contains("\"NetworkChanged\"")
         _ => false
     }
 }
