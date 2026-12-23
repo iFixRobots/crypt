@@ -1366,7 +1366,10 @@ pub fn reduce(mut s: Shell, act: Act) -> ui.Cmd<Act> {
                 s.tab_desk.cache.clear()
                 if tabs_inbox(s, s.list.scope) && !triage_searching(s) {
                     if tabs_own(s) is .Some(_) { tabs_splits(mut s) }
-                    else { list_load(mut s) }
+                    else {
+                        red_leave(mut s)
+                        list_load(mut s)
+                    }
                 }
             }
         }
