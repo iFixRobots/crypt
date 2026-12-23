@@ -48,6 +48,7 @@ pub struct AutoSync {
     interval_ms: u64 = AUTOSYNC_INTERVAL_MS
     started_ms: u64 = 0
     cursor: u64 = 0
+    flush_cursor: u64 = 0
     paces: Vec<AccountPace> = []
 }
 
@@ -435,26 +436,27 @@ priv fn has_due_outbox(mut db: sqlite.Db, account: str, now_ms: u64) -> bool
         LIMIT 1", [.Text(account.clone()), .UInt(now_ms)])?
 }
 
-/// Count ripe queued intents older than the 10s Undo grace period. Returns 0 when held for a
-/// mass destructive trash burst (`> 50` queued `trash` intents in a single op) so the user can
-/// review and apply them explicitly in MailboxChanges.
+/// IMAP spells Trash as a move to the account's Trash folder.
 priv fn is_mass_trash_held(mut db: sqlite.Db, account: str) -> bool
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    post.has_row(mut db, "SELECT 1 FROM intents
-        WHERE account=?1 AND state='queued' AND verb='trash'
-        GROUP BY op HAVING count(*) > ?2 LIMIT 1",
+    post.has_row(mut db, "SELECT 1 FROM intents i
+        WHERE i.account=?1 AND i.state='queued' AND (i.verb='trash' OR
+            (i.verb='move' AND EXISTS (SELECT 1 FROM places p
+                WHERE p.account=i.account AND p.key=i.dest AND p.role='trash')))
+        GROUP BY i.op HAVING count(*) > ?2 LIMIT 1",
         [.Text(account.clone()), .UInt(AUTOSYNC_CHANGE_BATCH)])?
 }
 
-priv fn ripe_intent_count(mut db: sqlite.Db, account: str, now_ms: u64) -> u64
+priv fn next_change_ms(mut db: sqlite.Db, account: str) -> u64
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    if now_ms < AUTOSYNC_UNDO_GRACE_MS { return 0 }
-    let cutoff = now_ms - AUTOSYNC_UNDO_GRACE_MS
     if is_mass_trash_held(mut db, account)? { return 0 }
-    let raw = post.find_int(mut db, "SELECT count(*) FROM intents
-        WHERE account=?1 AND state='queued' AND created_ms<=?2",
-        [.Text(account.clone()), .UInt(cutoff)])? ?? 0
-    if raw <= 0 { 0 } else { std.num.min<u64>(raw.to_u64(), AUTOSYNC_CHANGE_BATCH) }
+    let oldest = post.find_int(mut db, "SELECT i.created_ms FROM intents i
+        WHERE i.account=?1 AND i.state='queued' AND NOT EXISTS (
+            SELECT 1 FROM intents e WHERE e.rid=i.rid AND e.id<i.id
+                AND e.state IN ('queued','sending','uncertain'))
+        ORDER BY i.created_ms LIMIT 1", [.Text(account.clone())])? ?? return 0
+    if oldest < 0 { return 0 }
+    oldest.to_u64() + AUTOSYNC_UNDO_GRACE_MS
 }
 
 priv fn min_nonzero(a: u64, b: u64) -> u64 {
@@ -539,15 +541,18 @@ priv fn autosync_flush_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched
                            profile_dir: str, limited: bool, now_ms: u64) -> (bool, bool)
     needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
     fails { sqlite.SqliteError } {
-    for i in 0..logins.len() {
+    for offset in 0..logins.len() {
+        let i = (sched.flush_cursor + offset) % logins.len()
         if !logins[i].write { continue }
         let account = logins[i].account.clone()
         if account_blocked_trouble(mut db, account)? { continue }
         if pace_find(sched, account) is .Some(p) && p.next_flush_ms > now_ms { continue }
         if !post.transfer_rights(mut db, account)?.write { continue }
-        let ripe = ripe_intent_count(mut db, account, now_ms)?
+        let due = next_change_ms(mut db, account)?
+        let ripe = due != 0 && due <= now_ms
         let drafts_due = if limited { false } else { post.draft_jobs_due(mut db, account, now_ms)? }
-        if ripe == 0 && !drafts_due { continue }
+        if !ripe && !drafts_due { continue }
+        sched.flush_cursor = (i + 1) % logins.len()
         if !kc_refresh_if_needed(mut db, mut logins[i], profile_dir, now_ms) {
             post.sign_in_refused(mut db, account, now_ms)?
             record_flush_failure(mut sched, account, now_ms)
@@ -555,7 +560,8 @@ priv fn autosync_flush_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched
         }
         let login = logins[i].clone()
         let rev = post.revision(mut db)?
-        let res = Transfer { change_limit: ripe }
+        let res = Transfer { change_limit: AUTOSYNC_CHANGE_BATCH,
+            change_cutoff_ms: if ripe { now_ms - AUTOSYNC_UNDO_GRACE_MS } else { 0 } }
         let ok = try {
             register_login(mut db, login, false)?
             if login.kind == "gmail" {
@@ -563,14 +569,14 @@ priv fn autosync_flush_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched
                 defer provider.GmailLink.close(move link)
                 let profile = link.profile(login.secret)?
                 if !profile.address.eq_ignore_ascii_case(login.address) { fail provider.ProviderError.Authorization }
-                if ripe > 0 { apply_google(mut db, mut link, login, mut res)? }
+                if ripe { apply_google(mut db, mut link, login, mut res)? }
                 if drafts_due && res.unresolved == 0 { flush_google_drafts(mut db, mut link, login, mut res, .All)? }
             } else {
                 let server = provider.MailServer { host: login.host.clone(), port: login.port }
                 let auth = login_auth(login.username, login.secret, login.oauth)
-                let link = provider.imap_open(server, auth, provider.WireLimits {}, provider.ImapLimits {})?
+                let link = provider.imap_open(server, auth, autosync_wire_limits(), provider.ImapLimits {})?
                 defer provider.ImapLink.close(move link)
-                if ripe > 0 { apply_imap(mut db, mut link, login, mut res)? }
+                if ripe { apply_imap(mut db, mut link, login, mut res)? }
                 if drafts_due && res.unresolved == 0 { flush_imap_drafts(mut db, mut link, login, mut res, .All)? }
             }
             true
@@ -703,11 +709,9 @@ pub fn autosync_next_wake(mut db: sqlite.Db, logins: Vec<SignIn>, sched: AutoSyn
                 at = min_nonzero(at, target)
             }
         }
-        if login.write && rights.write && !is_mass_trash_held(mut db, account)? {
-            let oldest = post.find_int(mut db, "SELECT min(created_ms) FROM intents WHERE account=?1 AND state='queued'",
-                [.Text(account.clone())])?
-            if oldest is .Some(ms) && ms > 0 {
-                let ripe_at = ms.to_u64() + AUTOSYNC_UNDO_GRACE_MS
+        if login.write && rights.write {
+            let ripe_at = next_change_ms(mut db, account)?
+            if ripe_at != 0 {
                 let target = if flush_wait > ripe_at { flush_wait } else { ripe_at }
                 at = min_nonzero(at, target)
             }
@@ -780,7 +784,7 @@ pub fn autosync_tick_interactive(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut
     let (f_try, f_chg) = autosync_flush_one(mut db, mut logins, mut sched, profile_dir, limited, now_ms)?
     if f_try { attempted = true }
     if f_chg { changed = true }
-    if !limited && active is .None {
+    if !f_try && !limited && active is .None && rx.len() == 0 {
         let (p_try, p_chg) = active_pull_begin(mut db, mut logins, mut sched, profile_dir, now_ms, mut active, mut parked, rx)?
         if p_try { attempted = true }
         if p_chg { changed = true }
