@@ -37,6 +37,9 @@ pub struct AccountPace {
     next_send_ms: u64 = 0
     next_flush_ms: u64 = 0
     imap_slot: u64 = 0
+    standby_slot: u64 = 0
+    standby_until: u64 = 0
+    prepared_due: u64 = 0
     failures: u32 = 0
     send_failures: u32 = 0
     flush_failures: u32 = 0
@@ -46,6 +49,7 @@ pub struct AccountPace {
 
 pub struct AutoSync {
     enabled: bool = true
+    desktop_imap: bool = false
     interval_ms: u64 = AUTOSYNC_INTERVAL_MS
     started_ms: u64 = 0
     cursor: u64 = 0
@@ -131,6 +135,9 @@ fn pace_find(sched: AutoSync, account: str) -> Option<AccountPace> {
                 next_send_ms: p.next_send_ms,
                 next_flush_ms: p.next_flush_ms,
                 imap_slot: p.imap_slot,
+                standby_slot: p.standby_slot,
+                standby_until: p.standby_until,
+                prepared_due: p.prepared_due,
                 failures: p.failures,
                 send_failures: p.send_failures,
                 flush_failures: p.flush_failures,
@@ -690,6 +697,8 @@ pub fn autosync_next_wake(mut db: sqlite.Db, logins: Vec<SignIn>, sched: AutoSyn
     let limited = path.limited()
     let can_pull = !limited && imap_free_slot(sched, true) != 0
     let can_flush = imap_free_slot(sched, false) != 0
+    let can_prepare = !limited && imap_setup_slot(sched) != 0
+    let dispatch = false
     for login in logins {
         let account = login.account.clone()
         if pace_find(sched, account) is .Some(p) && p.imap_slot != 0 { continue }
@@ -715,6 +724,8 @@ pub fn autosync_next_wake(mut db: sqlite.Db, logins: Vec<SignIn>, sched: AutoSyn
                 waiting_for_undo = login.kind == "imap" && ripe_at > now
                 let target = if flush_wait > ripe_at { flush_wait } else { ripe_at }
                 at = min_nonzero(at, target)
+                if (sched.desktop_imap && login.kind == "imap" && target <= now) ||
+                    (can_prepare && imap_can_prepare(sched, login, ripe_at, now)) { dispatch = true }
             }
         }
         if can_pull && !waiting_for_undo {
@@ -726,7 +737,7 @@ pub fn autosync_next_wake(mut db: sqlite.Db, logins: Vec<SignIn>, sched: AutoSyn
             }
         }
     }
-    if at != 0 && at <= now { now + AUTOSYNC_MIN_RETRY_MS } else { at }
+    if dispatch { now + 50 } else if at != 0 && at <= now { now + AUTOSYNC_MIN_RETRY_MS } else { at }
 }
 
 /// Run one bounded background maintenance turn on the SQLite owner:
@@ -804,6 +815,9 @@ pub fn autosync_tick_interactive(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut
             record_flush_failure(mut sched, account, now_ms)
             break
         }
+    }
+    if imap.enabled && !limited && !rx.is_closed() {
+        imap_prepare_one(mut db, logins, mut sched, imap, now_ms)?
     }
     if !flushing && !limited && active is .None && rx.len() == 0 && imap_free_slot(sched, true) != 0 {
         let (p_try, p_chg) = active_pull_begin(mut db, mut logins, mut sched, profile_dir, now_ms, mut active, mut parked, rx, imap)?
