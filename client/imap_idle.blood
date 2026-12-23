@@ -47,7 +47,7 @@ pub enum IdleCtl {
 
 pub enum IdleEvent {
     Changed { account: str, generation: u64, batch: Option<post.SyncBatch> }
-    Active { account: str, active: bool }
+    Active { account: str, generation: u64, active: bool }
 }
 
 @derive(Clone)
@@ -122,8 +122,9 @@ pub fn idle_drain(ev: std.sync.Channel<IdleEvent>, mut state: IdleState, mut sch
                     }
                     nudged = true
                 }
-                .Active { account, active } => {
-                    autosync_set_idle_active(mut sched, account, active, now_ms)
+                .Active { account, generation, active } => {
+                    if active && (!state.enabled || generation != state.generation) { continue }
+                    autosync_set_idle_active(mut sched, account, generation, active, now_ms)
                 }
             }
             .Err(_) => break
@@ -169,10 +170,10 @@ priv fn idle_poll_cmd(cmd_rx: std.sync.Channel<IdleCmd>, mut pending: Option<Idl
     }
 }
 
-priv fn idle_notify_changed(spec: IdleSpec, move batch: Option<post.SyncBatch>, ev_tx: std.sync.Sink<IdleEvent>,
-                            mail_tx: std.sync.Sink<MailEvent>, nudge_tx: std.sync.Sink<u8>, host: u64)
+priv fn idle_notify(move event: IdleEvent, ev_tx: std.sync.Sink<IdleEvent>,
+                    mail_tx: std.sync.Sink<MailEvent>, nudge_tx: std.sync.Sink<u8>, host: u64)
     needs { MailWake } {
-    let _ = ev_tx.try_send(.Changed { account: spec.account.clone(), generation: spec.generation, batch })
+    let _ = ev_tx.try_send(move event)
     let _ = nudge_tx.try_send(1u8)
     if host != 0 {
         let _ = mail_tx.try_send(.IdleNudge)
@@ -309,6 +310,12 @@ priv fn idle_run_once(spec: IdleSpec, cmd_rx: std.sync.Channel<IdleCmd>, mut pen
 
     let connected_ns = std.sys.Clock.now()
     let announced = false
+    defer {
+        if announced {
+            idle_notify(.Active { account: spec.account.clone(), generation: spec.generation, active: false },
+                ev_tx, mail_tx, nudge_tx, host)
+        }
+    }
     let outcome: IdleStop = loop {
         if idle_poll_cmd(cmd_rx, mut pending) { break .Interrupted }
         let entered = try {
@@ -323,7 +330,8 @@ priv fn idle_run_once(spec: IdleSpec, cmd_rx: std.sync.Channel<IdleCmd>, mut pen
         if !entered { break .Retry }
         if !announced {
             announced = true
-            let _ = ev_tx.try_send(.Active { account: spec.account.clone(), active: true })
+            idle_notify(.Active { account: spec.account.clone(), generation: spec.generation, active: true },
+                ev_tx, mail_tx, nudge_tx, host)
         }
         let refresh_at = std.sys.Clock.now() + IDLE_REFRESH_NS
         let inner: IdleStop = loop {
@@ -336,20 +344,14 @@ priv fn idle_run_once(spec: IdleSpec, cmd_rx: std.sync.Channel<IdleCmd>, mut pen
                     link.idle_end_while(|_now: u64| -> bool { !cmd_rx.is_closed() && cmd_rx.len() == 0 })?
                     true
                 } catch { _ => false }
-                if ok { break .Retry } else {
-                    if announced { let _ = ev_tx.try_send(.Active { account: spec.account.clone(), active: false }) }
-                    return .Retry
-                }
+                if ok { break .Retry } else { return .Retry }
             }
             let event = try {
                 link.idle_poll(IDLE_SLICE_MS)?
             } catch {
                 provider.ProviderError.Authorization => break .Park
                 provider.ProviderError.Refused | provider.ProviderError.Limit => break .Throttled
-                _ => {
-                    if announced { let _ = ev_tx.try_send(.Active { account: spec.account.clone(), active: false }) }
-                    return .Retry
-                }
+                _ => return .Retry
             }
             match event {
                 .Timeout => ()
@@ -365,11 +367,9 @@ priv fn idle_run_once(spec: IdleSpec, cmd_rx: std.sync.Channel<IdleCmd>, mut pen
                     let batch = if host != 0 && ended_ok && link.idle_grew() {
                         idle_fetch(mut link, spec, selected, mut high, cmd_rx, by)
                     } else { Option<post.SyncBatch>.None }
-                    idle_notify_changed(spec, move batch, ev_tx, mail_tx, nudge_tx, host)
-                    if !ended_ok {
-                        if announced { let _ = ev_tx.try_send(.Active { account: spec.account.clone(), active: false }) }
-                        return .Retry
-                    }
+                    idle_notify(.Changed { account: spec.account.clone(), generation: spec.generation, batch },
+                        ev_tx, mail_tx, nudge_tx, host)
+                    if !ended_ok { return .Retry }
                     std.sys.Sleep.sleep(IDLE_COALESCE_NS)
                     break .Retry
                 }
@@ -384,9 +384,6 @@ priv fn idle_run_once(spec: IdleSpec, cmd_rx: std.sync.Channel<IdleCmd>, mut pen
             break inner
         }
         if !link.alive() { break .Retry }
-    }
-    if announced {
-        let _ = ev_tx.try_send(.Active { account: spec.account.clone(), active: false })
     }
     outcome
 }

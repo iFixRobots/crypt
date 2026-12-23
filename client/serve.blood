@@ -21,7 +21,8 @@ priv fn service_command(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: A
     if ask.part is .Finished { return depot.Reply { result: "{\"ok\":\"NoChange\"}" } }
     let command = ask.command
     let fields = std.json.Cursor.new(command)
-    if (fields.next_field() ?? .None) is .Some(first) && (first.key_eq("RunSendCheck") || first.key_eq("QuotaProbe")) {
+    let first_field = fields.next_field() ?? .None
+    if first_field is .Some(first) && (first.key_eq("RunSendCheck") || first.key_eq("QuotaProbe")) {
         return try {
             if first.key_eq("QuotaProbe") { quota_start(mut db, logins, mut run, command, intent)? }
             else { check_start(mut db, logins, mut run, command, intent)? }
@@ -34,6 +35,9 @@ priv fn service_command(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: A
     let compat_reply = api_compat_command(mut db, mut logins, mut sched, mut compat, profile_dir, demo, command)
     if compat_reply is .None { autosync_note_command(mut sched, command) }
     let result = compat_reply ?? autosync_request(mut db, mut logins, sched, command)? ?? local_command(mut db, command)
+    if result == "{\"ok\":\"Configured\"}" && first_field is .Some(f) && f.key_eq("NetworkChanged") {
+        autosync_nudge_ready(mut sched, logins, wall_ms(), 0)
+    }
     let changed = draft_change(command, result)
     depot.Reply { result: move result, changed }
 }
