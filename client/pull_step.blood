@@ -231,29 +231,10 @@ priv fn active_open_imap(mut db: sqlite.Db, login: SignIn) -> (bool, ActivePull)
     errdefer provider.ImapLink.close(move link)
     prepare_pull(mut db, login)?
     let result = Transfer {}
-    let places: Vec<post.Place> = []
-    let selected = ""
-    let name = ""
-    for folder in link.folders() {
-        if !provider.imap_folder_selectable(folder) { continue }
-        let role = folder_role(folder)
-        let chosen = folder.name == login.folder || (role is .Inbox && login.folder.eq_ignore_ascii_case("INBOX"))
-        let key = if role is .Inbox { "INBOX" } else { post.sha256_hex(folder.name) }
-        if chosen { selected = key.clone(); name = folder.name.clone() }
-        places.push(post.Place { key, remote: folder.name.clone(), name: folder.name.clone(), role })
-    }
-    if selected == "" { fail provider.ProviderError.Gone }
+    let (places, selected, name) = imap_places(link, login)?
     result.labels = post.sync_places(mut db, login.account, places, false, wall_ms())?
     let progress = post.sync_progress(mut db, login.account, selected)?
-    let known: Vec<provider.ImapSeen> = []
-    for row in post.sync_known(mut db, login.account, selected)? {
-        known.push(provider.ImapSeen { uid: row.uid, unread: row.unread, starred: row.starred })
-    }
-    for key in post.unreadable_known(mut db, login.account, selected)? {
-        if provider.imap_key_parts(key) is .Some(part) && part.validity == progress.validity && part.mailbox_key == selected {
-            known.push(provider.ImapSeen { uid: part.uid, unread: false, starred: false })
-        }
-    }
+    let known = imap_known(mut db, login.account, selected, progress.validity)?
     let pulled = link.sync(name, selected, imap_resume(progress), known)?
     if pulled.validity == 0 { fail provider.ProviderError.Protocol }
     if pulled.reset && login.head_only { fail provider.ProviderError.InvalidCheckpoint }
@@ -330,7 +311,7 @@ priv fn active_open_gmail(mut db: sqlite.Db, login: SignIn) -> (bool, ActivePull
 /// Returns `(attempted, changed)`.
 pub fn active_pull_begin(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync,
                          profile_dir: str, now_ms: u64, mut active: ActivePull, mut parked: ParkedPulls,
-                         rx: std.sync.Channel<Work>) -> (bool, bool)
+                         rx: std.sync.Channel<Work>, imap: ImapPool) -> (bool, bool)
     needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
     fails { sqlite.SqliteError } {
     if !(active is .None) || rx.is_closed() { return (false, false) }
@@ -345,6 +326,18 @@ pub fn active_pull_begin(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: 
     let skip_meta = login.skip_meta
     let rev = post.revision(mut db)?
     let opened: Result<(bool, ActivePull), str> = try {
+        if imap.enabled && kind == "imap" && login.head_only {
+            prepare_pull(mut db, login)?
+            let selected = login_place(login)
+            let progress = post.sync_progress(mut db, account, selected)?
+            let known = imap_known(mut db, account, selected, progress.validity)?
+            let slot = imap_free_slot(sched, true)
+            login.smtp_secret = ""
+            if !imap_start(imap, mut sched, account, slot, .Read { login, checkpoint: progress.checkpoint, known }) {
+                fail provider.ProviderError.Offline
+            }
+            return (true, post.revision(mut db)? != rev)
+        }
         let pair = if kind == "gmail" { active_open_gmail(mut db, login)? } else { active_open_imap(mut db, login)? }
         .Ok(move pair)
     } catch {
