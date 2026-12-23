@@ -139,6 +139,7 @@ priv fn receive_mail(mut p: Pump, mut s: Shell, event: MailEvent) needs { Native
 
 priv fn reader_can_pass(kind: ReqKind, key: Key) -> bool {
     match kind {
+        .Find { ask: .Body { .. } } => false
         .Directory | .CheckMail | .Foreground { .. } | .Network { .. } | .InboxCheck { .. }
         | .FolderRead { .. } | .Pictures { .. } | .Quiet { ask: .Lists } | .Beacon { .. }
         | .Find { .. } | .Search { .. } | .ServerQuery { .. } | .Meet { ask: .Facts { .. } } => true
@@ -152,13 +153,20 @@ priv fn reader_can_pass(kind: ReqKind, key: Key) -> bool {
 /// Until the first snapshot succeeds the worker may forward everything to the mail
 /// queue. Only overlap requests once the two replies can be told apart.
 priv fn pump_reader(mut p: Pump, mut s: Shell, ro_tx: std.sync.Sink<Work>) {
-    if !p.ro_ready || !p.ro_open || !s.reader.loading { return }
+    if !p.ro_ready || !p.ro_open || !s.reader.open || s.net.queue.len() == 0 { return }
     let .Some(active) = s.net.flying else { return }
     if !reader_can_pass(active.kind, s.reader.key) { return }
     for pick in 0..s.net.queue.len() {
         let r = s.net.queue[pick]
         if r.kind is .View { keep: true, .. } || reader_can_pass(r.kind, s.reader.key) { continue }
-        let .Reader { key } = r.kind else { return }
+        let key = match r.kind {
+            .Reader { key } => {
+                if !s.reader.loading { return }
+                key.clone()
+            }
+            .Find { ask: .Body { key, .. } } => key.clone()
+            _ => return
+        }
         if r.epoch != s.reader.epoch { continue }
         if !key.same(s.reader.key) { return }
         let json = wire_command(s, r)
@@ -315,7 +323,7 @@ fn pump(mut p: Pump, mut s: Shell, mut w: ui.slab.Window<Act>, tx: std.sync.Sink
                 let sent_ro = false
                 let use_ro = p.ready && p.ro_open && !blocking && match s.net.flying {
                     .Some(r) => match r.kind {
-                        .Reader { .. } | .FindHere { .. } | .View { .. } => true
+                        .Reader { .. } | .FindHere { .. } | .View { .. } | .Find { ask: .Body { .. } } => true
                         _ => false
                     }
                     .None => false

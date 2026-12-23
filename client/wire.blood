@@ -443,7 +443,7 @@ fn wire_pick_index(queue: Vec<Req>) -> u64 {
     let i: u64 = 0
     while i < queue.len() {
         match queue[i].kind {
-            .Reader { .. } | .FindHere { .. } | .Hydrate { .. } => return i
+            .Reader { .. } | .FindHere { .. } | .Hydrate { .. } | .Find { ask: .Body { .. } } => return i
             .Directory | .View { keep: true, .. } | .CheckMail => i += 1
             _ => return 0
         }
@@ -905,7 +905,7 @@ fn wire_message(data: std.json.Value, c: Clock) -> Message {
         to: wire_names(field(h, "to")), cc: wire_names(field(h, "cc")),
         recipients: cor_addressees(field(h, "to"), field(h, "cc")),
         date_ms, when: fmt_full_date(date_ms, c), preview: word(h, "preview"), text,
-        state, unread: wire_flag(h, "unread"), starred: wire_flag(h, "starred"),
+        state, has_html: word(h, "mime") == "text/html", unread: wire_flag(h, "unread"), starred: wire_flag(h, "starred"),
         from_me: wire_flag(data, "from_me"), files: wire_files(field(h, "attachments")),
         size: wire_num(h, "size_estimate"), impostor: imp_of(field(data, "impostor")),
         headers: rhdr_parse_headers(data)

@@ -563,7 +563,7 @@ priv fn read_mail(path: str, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailE
     }
 }
 
-/// Serves pure read-only snapshot commands (`Reader`, `ReaderWithBodies`, `FindHere`, `View`) on
+/// Serves pure read-only snapshot commands (`Reader`, `ReaderWithBodies`, `RichBody`, `FindHere`, `View`) on
 /// a separate read-only WAL connection so opening a conversation never waits behind background
 /// IMAP/Gmail network I/O on `local_loop`. Opens lazily after `local_loop` emits `.Ready`, and
 /// forwards to `fallback` if the read-only handle cannot be opened.
