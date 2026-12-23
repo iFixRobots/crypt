@@ -34,6 +34,17 @@ if (Test-Path -LiteralPath $shim -PathType Leaf) {
 $objDir = Join-Path $env:RUNNER_TEMP ('crypt-win-obj-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $objDir | Out-Null
 try {
+    $sqliteZip = Join-Path $objDir 'sqlite.zip'
+    $sqliteDir = Join-Path $objDir 'sqlite-amalgamation-3550000'
+    Invoke-WebRequest -Uri 'https://www.sqlite.org/2026/sqlite-amalgamation-3550000.zip' -OutFile $sqliteZip
+    if ((Get-FileHash -LiteralPath $sqliteZip -Algorithm SHA256).Hash -ne 'c3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782') {
+        throw 'SQLite amalgamation SHA-256 mismatch'
+    }
+    Expand-Archive -LiteralPath $sqliteZip -DestinationPath $objDir
+    & clang.exe -c -O2 -DSQLITE_ENABLE_FTS5 -DSQLITE_OMIT_LOAD_EXTENSION -D_CRT_SECURE_NO_WARNINGS `
+        -fms-runtime-lib=dll --target=x86_64-pc-windows-msvc (Join-Path $sqliteDir 'sqlite3.c') -o (Join-Path $objDir 'sqlite3.obj')
+    if ($LASTEXITCODE -ne 0) { throw "clang failed on sqlite3.c ($LASTEXITCODE)" }
+
     $llFiles = @()
     foreach ($line in $manifestLines) {
         if ($line -match '^([0-9]{4}-[^ ]+\.ll) [0-9]') { $llFiles += $Matches[1] }
@@ -72,6 +83,12 @@ try {
         $in = Join-Path $IrDir ($rel.Replace('/', '\'))
         $out = Join-Path $objDir (($rel -replace '[/\\]', '__') + '.obj')
         $defs = @()
+        if ($in -eq $shim) {
+            $src = [IO.File]::ReadAllText($shim).Replace('<winsqlite/winsqlite3.h>', '<sqlite3.h>')
+            $in = Join-Path $objDir 'shim.c'
+            [IO.File]::WriteAllText($in, $src, [Text.UTF8Encoding]::new($false))
+            $defs = @("-I$sqliteDir")
+        }
         if ($rel -like '*oauth_bundle.c') {
             $defs = @(
                 '-DCRYPT_GOOGLE_CLIENT_ID=""',
@@ -98,7 +115,7 @@ try {
         'kernel32.lib', 'synchronization.lib', 'bcrypt.lib', 'ws2_32.lib', 'secur32.lib',
         'comdlg32.lib', 'shell32.lib', 'user32.lib', 'gdi32.lib', 'ole32.lib', 'oleaut32.lib',
         'advapi32.lib', 'd3d12.lib', 'dxgi.lib', 'dwrite.lib', 'dcomp.lib', 'dwmapi.lib',
-        'imm32.lib', 'dxguid.lib', 'winsqlite3.lib',
+        'imm32.lib', 'dxguid.lib',
         'legacy_stdio_definitions.lib', 'msvcrt.lib', 'ucrt.lib', 'vcruntime.lib'
     )
 
