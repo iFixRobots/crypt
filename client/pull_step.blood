@@ -162,7 +162,7 @@ pub fn active_pull_conflicts(active: ActivePull, parked: ParkedPulls, work: Work
     match work {
         .SignInImap { .. } | .SignInGoogle { .. } | .SignInMicrosoft { .. }
         | .MailboxChanges { .. } | .FolderRead { .. } | .Release { .. }
-        | .UploadDraft { .. } | .Import { .. } | .DesktopCheck { .. } => true
+        | .UploadDraft { .. } | .Import { .. } | .DesktopCheck { .. } | .PauseIncoming => true
         .Command { json } => imap_command_barrier(json) is .Some(_) || json.contains("\"NetworkChanged\"")
         .ServiceAsk { ask } => ask.resume != 0 || imap_command_barrier(ask.command) is .Some(_) ||
             ask.command.contains("\"NetworkChanged\"")

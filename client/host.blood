@@ -8,6 +8,7 @@ struct Pump {
     ro_open: bool = true
     resuming: bool = false
     checking: bool = false
+    automatic: bool = false
     waiting: bool = false
     fault: str = ""
     import_path: str = ""
@@ -125,6 +126,20 @@ priv fn receive_mail(mut p: Pump, mut s: Shell, event: MailEvent) needs { Native
     }
 }
 
+priv fn pump_incoming(mut p: Pump, mut s: Shell, tx: std.sync.Sink<Work>) {
+    if !p.ready || p.fault != "" || p.setup_ticket != 0 || p.reconnecting { return }
+    if !s.automatic {
+        if p.automatic && tx.try_send(Work.PauseIncoming) is .Ok(_) { p.automatic = false }
+        return
+    }
+    p.automatic = true
+    if !p.checking && s.clock.now_ms >= s.next_incoming && !s.draft.dirty && !s.setup.open &&
+        !s.net.down && s.dir.network != "Offline" && tx.try_send(Work.CheckIncoming) is .Ok(_) {
+        s.next_incoming = s.clock.now_ms + AUTOSYNC_INTERVAL_MS
+        p.checking = true
+    }
+}
+
 fn pump(mut p: Pump, mut s: Shell, mut w: ui.slab.Window<Act>, tx: std.sync.Sink<Work>,
              ro_tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, blocking: bool) -> bool needs { NativeDesktop, NativeKeychain } {
     if p.fault == "Offline" && !p.waiting && s.net.queue.len() > 0 && !blocking {
@@ -212,16 +227,7 @@ fn pump(mut p: Pump, mut s: Shell, mut w: ui.slab.Window<Act>, tx: std.sync.Sink
                 Work.Import { path }
             } else {
                 let .Some(json) = pop_request(mut s) else {
-                    // Dispatch background autosync here (before returning idle) without setting
-                    // `p.waiting`, so user commands stay decoupled from periodic checks.
-                    if !blocking && !p.checking && p.fault == "" && s.automatic &&
-                        s.clock.now_ms >= s.next_incoming && !s.draft.dirty && !s.setup.open &&
-                        !s.net.down && s.dir.network != "Offline" {
-                        if tx.try_send(Work.CheckIncoming) is .Ok(_) {
-                            s.next_incoming = s.clock.now_ms + AUTOSYNC_INTERVAL_MS
-                            p.checking = true
-                        }
-                    }
+                    if !blocking { pump_incoming(mut p, mut s, tx) }
                     return true
                 }
                 if s.net.flying is .Some(r) && r.kind is .CheckMail {
@@ -285,7 +291,10 @@ fn pump(mut p: Pump, mut s: Shell, mut w: ui.slab.Window<Act>, tx: std.sync.Sink
             if blocking { return false }
             continue
         }
-        if !blocking { return true }
+        if !blocking {
+            pump_incoming(mut p, mut s, tx)
+            return true
+        }
         let event = try { rx.recv()? } catch { std.sync.ChannelClosed {} => return false }
         receive_mail(mut p, mut s, event)
         w.invalidate()
