@@ -477,18 +477,18 @@ priv fn wi_dest_lost(mut db: sqlite.Db, account: str, verb: IntentVerb, dest: st
 
 /// The queued intents of `account` whose turn it is, oldest first, at most `limit`: none
 /// while an earlier one of the same message is unresolved.
-priv fn wi_next_rows(mut db: sqlite.Db, account: str, limit: u64) -> Vec<wi_IntentRow> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+priv fn wi_next_rows(mut db: sqlite.Db, account: str, limit: u64, cutoff_ms: u64) -> Vec<wi_IntentRow> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     let rows: Vec<wi_IntentRow> = []
     let st = db.prepare("SELECT i.id, i.op, i.cid, i.undo, i.verb, i.dest, i.state, i.attempt
         FROM intents i
-        WHERE i.account = ?1 AND i.state = 'queued'
+        WHERE i.account = ?1 AND i.state = 'queued' AND (?3 = 0 OR i.created_ms <= ?3)
             AND NOT EXISTS (
                 SELECT 1 FROM intents e
                 WHERE e.rid = i.rid AND e.id < i.id AND e.state IN ('queued', 'sending', 'uncertain')
             )
         ORDER BY i.id ASC LIMIT ?2")?
     defer { let _ = try st.close() }
-    bind(mut st, [.Text(account.clone()), .UInt(limit)])?
+    bind(mut st, [.Text(account.clone()), .UInt(limit), .UInt(cutoff_ms)])?
     while st.step()? {
         rows.push(wi_IntentRow {
             id: st.int(0)?,
@@ -508,14 +508,14 @@ priv fn wi_next_rows(mut db: sqlite.Db, account: str, limit: u64) -> Vec<wi_Inte
 /// One whose copy is gone ends as gone, and one whose label or folder is no longer a place
 /// of the account as a conflict, with what waited for it let go: neither is handed over, and
 /// the queue is looked at again, so what cannot be sent never holds back what can.
-pub fn wi_claim(mut db: sqlite.Db, account: str, limit: u64, now_ms: u64) -> Vec<Intent> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+pub fn wi_claim(mut db: sqlite.Db, account: str, limit: u64, now_ms: u64, cutoff_ms: u64, one_command: bool) -> Vec<Intent> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     let _ = remote_gate(mut db, account)?
     let capped: u64 = wi_clamp_limit(limit)
     let out: Vec<Intent> = []
     let waiting: bool = true
     // Every look that claims nothing has settled each intent it found, so the looks end.
     while waiting && out.len() == 0 {
-        let rows: Vec<wi_IntentRow> = wi_next_rows(mut db, account, capped)?
+        let rows: Vec<wi_IntentRow> = wi_next_rows(mut db, account, capped, cutoff_ms)?
         waiting = rows.len() > 0
         for r in rows {
             let copy_opt: Option<wi_CopyInfo> = wi_copy_info(mut db, r.cid)?
@@ -526,6 +526,12 @@ pub fn wi_claim(mut db: sqlite.Db, account: str, limit: u64, now_ms: u64) -> Vec
                 },
                 .Some(cp) => {
                     let .Some(verb) = intent_verb_of(r.verb) else { fail Fault { kind: .Storage } }
+                    if one_command && out.len() > 0 {
+                        let first = out[0]
+                        if verb != first.verb || r.dest != first.to || cp.place != first.place { continue }
+                        let .Some(validity) = imap_copy_validity(first.key, first.place, first.uid) else { break }
+                        if imap_copy_validity(cp.key, cp.place, cp.uid) != .Some(validity) { continue }
+                    }
                     if wi_dest_lost(mut db, account, verb, r.dest)? {
                         exec(mut db, "UPDATE intents SET state = 'conflict', settled_ms = ?2 WHERE id = ?1",
                             [.Int(r.id), .UInt(now_ms)])?
