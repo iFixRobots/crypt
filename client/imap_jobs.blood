@@ -207,7 +207,7 @@ priv fn imap_write_job(login: SignIn, move ops: Vec<post.Intent>, jobs: std.sync
             else if batch.len() == 0 { ImapAnswer {} }
             else { imap_command(mut link, batch) }
         let ready = answer.failed is .None && link.alive()
-        let result = imap_write_result(login.account, move batch, move answer, ready)
+        let result = imap_write_result(login.account, std.mem.replace(mut batch, []), move answer, ready)
         if !imap_notify(done, commands, move result) || !ready { return .None }
         let by = std.sys.Clock.now() + IMAP_STANDBY_MS * 1_000_000
         let job = loop {
