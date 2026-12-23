@@ -138,7 +138,10 @@ priv fn receive_mail(mut p: Pump, mut s: Shell, event: MailEvent) needs { Native
 
 priv fn reader_can_pass(kind: ReqKind, key: Key) -> bool {
     match kind {
-        .Directory | .CheckMail | .Foreground { .. } | .Network { .. } | .InboxCheck { .. } | .Pictures { .. } => true
+        .Directory | .CheckMail | .Foreground { .. } | .Network { .. } | .InboxCheck { .. }
+        | .FolderRead { .. } | .Pictures { .. } | .Quiet { ask: .Lists } | .Beacon { .. }
+        | .Find { ask: .Tabs } => true
+        .Hydrate { key: other, .. } => !other.same(key)
         // Opening the previous conversation may have queued its automatic mark-read.
         .Mail { key: other, verb: .Read { on: true }, ticket: 0 } => !other.same(key)
         _ => false
