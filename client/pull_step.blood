@@ -135,15 +135,17 @@ pub fn parked_pulls_close(move parked: ParkedPulls) needs { provider.MailWire, s
 }
 
 /// Take `account`'s pull back when its connection and listing still serve.
-priv fn active_pull_resume(mut active: ActivePull, mut parked: ParkedPulls, account: str, announced: bool, now_ms: u64) -> bool
-    needs { provider.MailWire, std.sys.Clock } {
+priv fn active_pull_resume(mut active: ActivePull, mut parked: ParkedPulls, current: SignIn, announced: bool, now_ms: u64) -> bool
+    needs { provider.MailWire, std.sys.Clock, std.sys.Time } {
+    let account = current.account.clone()
     let cur = ActivePull.None
     if active_pull_account(parked.a) == account { std.mem.swap(mut cur, mut parked.a) }
     else if active_pull_account(parked.b) == account { std.mem.swap(mut cur, mut parked.b) }
     else if active_pull_account(parked.c) == account { std.mem.swap(mut cur, mut parked.c) }
     match move cur {
         .Imap { account: held, login, link, place, reset, batch, size, changes, idx, revisit, ridx, end, result, fetched, listed_ms, relist } => {
-            if link.alive() && !pull_listing_stale(listed_ms, relist || announced, now_ms) {
+            if link.alive() && imap_session_live(login) && imap_same_login(login, current) &&
+                !pull_listing_stale(listed_ms, relist || announced, now_ms) {
                 active_pull_replace(mut active, ActivePull.Imap { account: held, login, link, place, reset, batch, size, changes, idx, revisit, ridx, end, result, fetched, listed_ms, relist: relist || announced })
                 return true
             }
@@ -317,11 +319,11 @@ pub fn active_pull_begin(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: 
     if !(active is .None) || rx.is_closed() { return (false, false) }
     let announced: Vec<str> = []
     if !parked.empty() { for p in sched.paces { if p.nudged { announced.push(p.account.clone()) } } }
-    let .Some(login) = autosync_pick_pull(mut db, mut logins, mut sched, profile_dir, now_ms)? else {
+    let .Some(login) = autosync_pick_pull(mut db, mut logins, mut sched, profile_dir, now_ms, rx.len() != 0)? else {
         return (false, false)
     }
     let account = login.account.clone()
-    if active_pull_resume(mut active, mut parked, account, announced.contains(account), now_ms) { return (true, false) }
+    if active_pull_resume(mut active, mut parked, login, announced.contains(account), now_ms) { return (true, false) }
     let kind = login.kind.clone()
     let skip_meta = login.skip_meta
     let rev = post.revision(mut db)?
@@ -382,7 +384,7 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                         now_ms: u64, rx: std.sync.Channel<Work>, other_due: bool) -> PullStep
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
     fails { sqlite.SqliteError } {
-    if rx.is_closed() {
+    if rx.is_closed() || (active is .Imap { login, .. } && !imap_session_live(login)) {
         active_pull_flush_and_drop(mut db, mut active)
         return PullStep { done: true }
     }

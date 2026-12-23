@@ -307,6 +307,9 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
         }
         if imap.enabled && imap_in_use(sched) {
             let wait = imap_barrier(work, scheduled_check)
+            if wait is .Some(_) {
+                imap_release_unused(mut db, mut sched, imap, wait, post.path_state(mut db)?)?
+            }
             let changed = imap_drain(mut db, logins, mut sched, imap, wait, false)?
             imap_release_unused(mut db, mut sched, imap, wait, post.path_state(mut db)?)?
             if changed {
