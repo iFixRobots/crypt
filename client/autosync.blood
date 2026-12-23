@@ -37,6 +37,8 @@ pub struct AccountPace {
     next_send_ms: u64 = 0
     next_flush_ms: u64 = 0
     imap_slot: u64 = 0
+    imap_reading: bool = false
+    imap_paused: bool = false
     standby_slot: u64 = 0
     standby_until: u64 = 0
     prepared_due: u64 = 0
@@ -135,6 +137,8 @@ fn pace_find(sched: AutoSync, account: str) -> Option<AccountPace> {
                 next_send_ms: p.next_send_ms,
                 next_flush_ms: p.next_flush_ms,
                 imap_slot: p.imap_slot,
+                imap_reading: p.imap_reading,
+                imap_paused: p.imap_paused,
                 standby_slot: p.standby_slot,
                 standby_until: p.standby_until,
                 prepared_due: p.prepared_due,

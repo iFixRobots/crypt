@@ -256,20 +256,26 @@ pub fn ImapLink.search(mut l: ImapLink, folder: str, query: ImapQuery, limit: u3
 /// Apply `mutation` to `uids` in `place`. A write that left before a stream loss reports
 /// `Outcome.Uncertain` per affected target instead of failing.
 pub fn ImapLink.apply(mut l: ImapLink, place: ImapPlace, uids: Vec<u32>, mutation: Mutation, to_key: str) -> Vec<TargetResult> needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    let flow = ImapApply.new(place, uids, mutation, to_key)
+    l.apply_flow(mut flow)?
+}
+
+pub fn ImapLink.apply_flow(mut l: ImapLink, mut flow: ImapApply) -> Vec<TargetResult> needs { MailWire, std.sys.Clock } fails { ProviderError } {
     if !l.alive() { fail imapd_cause(l) }
     let by: u64 = wire_deadline(std.sys.Clock.now(), l.wire.total_ms)
-    let flow: ImapApply = ImapApply.new(place, uids, mutation, to_key)
     loop {
-        let step: Option<Vec<TargetResult>> = try {
-            flow.step(mut l.session)?
-        } catch {
-            e => fail imapd_refine(l, e),
-        }
-        match move step {
-            .Some(results) => break results,
-            .None => imapd_turn(mut l, by),
-        }
+        if l.apply_turn(mut flow, by, true)? is .Some(results) { return move results }
     }
+}
+
+/// A caller can stop between SELECT, FETCH and the mutation. Once the write
+/// has left, keep reading its answer even if the caller has asked to stop.
+pub fn ImapLink.apply_turn(mut l: ImapLink, mut flow: ImapApply, by: u64, proceed: bool) -> Option<Vec<TargetResult>>
+    needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    if !proceed && !(flow.stage is .Writing) { fail .NotSent }
+    let step = try { flow.step(mut l.session)? } catch { e => fail imapd_refine(l, e) }
+    if step is .None { imapd_turn(mut l, by) }
+    move step
 }
 
 /// Open `mailbox` read-only (`EXAMINE`) so watching it never clears `\Recent` or alters flags.
