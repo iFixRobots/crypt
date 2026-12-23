@@ -190,18 +190,18 @@ priv fn imap_write_result(account: str, move ops: Vec<post.Intent>, move answer:
 priv fn imap_write_job(login: SignIn, move ops: Vec<post.Intent>, jobs: std.sync.Channel<ImapJob>,
                        done: std.sync.Channel<ImapResult>, commands: std.sync.Channel<Work>) -> Option<ImapJob>
     needs { provider.MailWire, std.sys.Clock, std.sys.Time, std.sys.Sleep } {
+    let batch = move ops
     let link = try {
         if commands.is_closed() || !imap_session_live(login) { fail provider.ProviderError.Offline }
         imap_connect_job(login)?
     } catch {
         err => {
             let answer = ImapAnswer { failed: .Some(.NotSent), refused_login: err is .Authorization }
-            let _ = imap_notify(done, commands, imap_write_result(login.account, move ops, move answer, false))
+            let _ = imap_notify(done, commands, imap_write_result(login.account, std.mem.replace(mut batch, []), move answer, false))
             return .None
         }
     }
     defer provider.ImapLink.close(move link)
-    let batch = move ops
     loop {
         let answer = if commands.is_closed() || !imap_session_live(login) { ImapAnswer { failed: .Some(.NotSent) } }
             else if batch.len() == 0 { ImapAnswer {} }
