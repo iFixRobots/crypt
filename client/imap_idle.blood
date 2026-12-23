@@ -26,9 +26,12 @@ const IDLE_COALESCE_NS: u64 = 250_000_000
 const IDLE_STEADY_NS: u64 = 60_000_000_000
 /// Extra backoff when a server reports throttling or a connection limit.
 const IDLE_THROTTLE_MS: u64 = 300_000
+const IDLE_FETCH_MS: u64 = 2_000
+const IDLE_FETCH_BYTES: u64 = 1_048_576
 
 @derive(Clone, Eq)
 pub struct IdleSpec {
+    generation: u64
     account: str
     host: str
     port: u16
@@ -43,7 +46,7 @@ pub enum IdleCtl {
 }
 
 pub enum IdleEvent {
-    Changed { account: str }
+    Changed { account: str, generation: u64, batch: Option<post.SyncBatch> }
     Active { account: str, active: bool }
 }
 
@@ -56,7 +59,9 @@ priv enum IdleCmd {
 /// Mailbox-owner-side cache for avoiding redundant `IdleCtl.Sync` pushes.
 pub struct IdleState {
     enabled: bool = false
+    generation: u64 = 0
     specs: Vec<IdleSpec> = []
+    arrivals: Vec<post.SyncBatch> = []
 }
 
 priv fn idle_specs_same(a: Vec<IdleSpec>, b: Vec<IdleSpec>) -> bool {
@@ -67,7 +72,7 @@ priv fn idle_specs_same(a: Vec<IdleSpec>, b: Vec<IdleSpec>) -> bool {
     true
 }
 
-priv fn idle_collect_specs(logins: Vec<SignIn>) -> Vec<IdleSpec> {
+priv fn idle_collect_specs(logins: Vec<SignIn>, generation: u64) -> Vec<IdleSpec> {
     let out: Vec<IdleSpec> = []
     for login in logins {
         if out.len() >= IDLE_MAX_ACCOUNTS { break }
@@ -77,6 +82,7 @@ priv fn idle_collect_specs(logins: Vec<SignIn>) -> Vec<IdleSpec> {
         }
         let folder = if login.folder != "" { login.folder.clone() } else { "INBOX" }
         out.push(IdleSpec {
+            generation,
             account: login.account.clone(),
             host: login.host.clone(),
             port: login.port,
@@ -91,22 +97,29 @@ priv fn idle_collect_specs(logins: Vec<SignIn>) -> Vec<IdleSpec> {
 
 /// Push the current active IMAP session set to `idle_supervisor` whenever it changes.
 pub fn idle_reconcile(mut state: IdleState, ctl: std.sync.Sink<IdleCtl>, logins: Vec<SignIn>, enabled: bool) {
-    let specs: Vec<IdleSpec> = if enabled { idle_collect_specs(logins) } else { [] }
+    let specs: Vec<IdleSpec> = if enabled { idle_collect_specs(logins, state.generation) } else { [] }
     if state.enabled == enabled && idle_specs_same(state.specs, specs) { return }
+    for spec in mut specs { spec.generation = state.generation + 1 }
     if ctl.try_send(.Sync { enabled, specs: specs.clone() }) is .Ok(_) {
         state.enabled = enabled
+        state.generation += 1
+        state.arrivals.clear()
         state.specs = specs
     }
 }
 
 /// Drain pending IDLE watcher events into `sched`. Returns `true` if any account was nudged.
-pub fn idle_drain(ev: std.sync.Channel<IdleEvent>, mut sched: AutoSync, now_ms: u64) -> bool {
+pub fn idle_drain(ev: std.sync.Channel<IdleEvent>, mut state: IdleState, mut sched: AutoSync, now_ms: u64) -> bool {
     let nudged = false
     loop {
         match ev.try_recv() {
             .Ok(item) => match move item {
-                .Changed { account } => {
+                .Changed { account, generation, batch } => {
+                    if !state.enabled || generation != state.generation { continue }
                     autosync_nudge(mut sched, account)
+                    if sched.desktop_imap && sched.enabled && state.arrivals.len() < IDLE_MAX_ACCOUNTS {
+                        if move batch is .Some(mail) { state.arrivals.push(move mail) }
+                    }
                     nudged = true
                 }
                 .Active { account, active } => {
@@ -156,15 +169,81 @@ priv fn idle_poll_cmd(cmd_rx: std.sync.Channel<IdleCmd>, mut pending: Option<Idl
     }
 }
 
-priv fn idle_notify_changed(account: str, ev_tx: std.sync.Sink<IdleEvent>,
+priv fn idle_notify_changed(spec: IdleSpec, move batch: Option<post.SyncBatch>, ev_tx: std.sync.Sink<IdleEvent>,
                             mail_tx: std.sync.Sink<MailEvent>, nudge_tx: std.sync.Sink<u8>, host: u64)
     needs { MailWake } {
-    let _ = ev_tx.try_send(.Changed { account: account.clone() })
+    let _ = ev_tx.try_send(.Changed { account: spec.account.clone(), generation: spec.generation, batch })
     let _ = nudge_tx.try_send(1u8)
     if host != 0 {
         let _ = mail_tx.try_send(.IdleNudge)
         let _ = MailWake.post(host, ui.EV_TICK.to_u64(), 0, 0, 0)
     }
+}
+
+/// Use the read-only connection between DONE and the next IDLE. Normal sync
+/// still reconciles every UID, including mail beyond the time and size limits.
+priv fn idle_fetch(mut link: provider.ImapLink, spec: IdleSpec, box: provider.ImapMailbox, mut high: u32,
+                   commands: std.sync.Channel<IdleCmd>, by: u64) -> Option<post.SyncBatch>
+    needs { provider.MailWire, std.sys.Clock } {
+    if !spec.folder.eq_ignore_ascii_case("INBOX") || !box.name.eq_ignore_ascii_case("INBOX") ||
+        box.uid_not_sticky || box.validity == 0 || (box.uid_next ?? 0) == 0 { return .None }
+    let place = provider.ImapPlace { key: "INBOX", mailbox: box.name.clone(), validity: box.validity }
+    let uids = link.arrivals_while(place, high,
+        |now: u64| -> bool { now < by && !commands.is_closed() && commands.len() == 0 }) ?? return .None
+    let batch = post.SyncBatch { account: spec.account.clone(), place: "INBOX", validity: box.validity }
+    let left = IDLE_FETCH_BYTES
+    let i = uids.len()
+    while i > 0 && left != 0 && uids.len() - i < AUTOSYNC_PULL_CHUNK && std.sys.Clock.now() < by {
+        i -= 1
+        let uid = uids[i]
+        if uid > high { high = uid }
+        let raw = link.read_while(place, uid, left,
+            |now: u64| -> bool { now < by && !commands.is_closed() && commands.len() == 0 }) ?? break
+        left -= raw.bytes.len()
+        let key = provider.imap_key(place.key, place.validity, uid)
+        let item = received(key, uid, "", move raw.bytes, raw.internal_ms ?? 0, raw.unread, raw.starred, [])
+        if item is .Mail(_) { batch.items.push(move item) }
+    }
+    if batch.items.len() == 0 { .None } else { .Some(move batch) }
+}
+
+/// Only the SQLite owner can accept new UIDs. Wait for older operations on
+/// this account, then check the current epoch without advancing its checkpoint.
+fn idle_apply(mut db: sqlite.Db, mut state: IdleState, sched: AutoSync, logins: Vec<SignIn>, wait: Option<str>,
+              path: post.PathState) -> bool needs { sqlite.SqliteSys, std.sys.Time, std.sys.Clock } fails { sqlite.SqliteError } {
+    if state.arrivals.len() == 0 { return false }
+    let batches = std.mem.replace(mut state.arrivals, [])
+    if !state.enabled || !sched.enabled || path.limited() || path.path == "Offline" { return false }
+    let before = post.revision(mut db)?
+    for batch in move batches {
+        let account = batch.account.clone()
+        if wait is .Some(target) && (target == "" || target == account) { continue }
+        if imap_pending(sched, account) { state.arrivals.push(move batch); continue }
+        let live = false
+        for login in logins {
+            if login.account == account && login.kind == "imap" && login_place(login) == "INBOX" &&
+                imap_session_live(login) { live = true; break }
+        }
+        if !live || account_blocked_trouble(mut db, account)? { continue }
+        try {
+            let progress = post.sync_progress(mut db, account, "INBOX")?
+            if progress.resetting || progress.validity != batch.validity { continue }
+            let cp = provider.ImapCheckpoint.parse(progress.checkpoint) ?? continue
+            if cp.validity != batch.validity { continue }
+            let last = post.find_int(mut db, "SELECT max(uid) FROM copies WHERE account=?1 AND place='INBOX'",
+                [.Text(account.clone())])? ?? 0
+            let items = std.mem.replace(mut batch.items, [])
+            for item in move items {
+                if item is .Mail(m) && m.uid > cp.high && m.uid.to_i64() > last &&
+                    post.message_rid(mut db, account, m.key)? is .None { batch.items.push(move item) }
+            }
+            if batch.items.len() != 0 { let _ = post.sync_apply(mut db, batch, wall_ms())? }
+        } catch {
+            post.Fault { .. } => ()
+            _ => ?
+        }
+    }
+    post.revision(mut db)? != before
 }
 
 priv fn idle_pick_folder(link: provider.ImapLink, want: str) -> str {
@@ -210,15 +289,15 @@ priv fn idle_run_once(spec: IdleSpec, cmd_rx: std.sync.Channel<IdleCmd>, mut pen
 
     let mailbox = idle_pick_folder(link, spec.folder)
     let selected = try {
-        let _ = link.select_readonly_while(mailbox,
+        link.select_readonly_while(mailbox,
             |_now: u64| -> bool { !cmd_rx.is_closed() && cmd_rx.len() == 0 })?
-        true
     } catch {
         provider.ProviderError.Authorization => return .Park
         provider.ProviderError.Refused | provider.ProviderError.Limit => return .Throttled
-        _ => false
+        _ => return .Retry
     }
-    if !selected { return .Retry }
+    let next = selected.uid_next ?? 0
+    let high: u32 = if next == 0 { 0 } else { next - 1 }
 
     let connected_ns = std.sys.Clock.now()
     let announced = false
@@ -245,7 +324,10 @@ priv fn idle_run_once(spec: IdleSpec, cmd_rx: std.sync.Channel<IdleCmd>, mut pen
             if now >= connected_ns + IDLE_STEADY_NS { steady = true }
             if now >= refresh_at {
                 // Cleanly cycle DONE + IDLE before NAT or server timeout.
-                let ok = try { link.idle_end()?; true } catch { _ => false }
+                let ok = try {
+                    link.idle_end_while(|_now: u64| -> bool { !cmd_rx.is_closed() && cmd_rx.len() == 0 })?
+                    true
+                } catch { _ => false }
                 if ok { break .Retry } else {
                     if announced { let _ = ev_tx.try_send(.Active { account: spec.account.clone(), active: false }) }
                     return .Retry
@@ -267,8 +349,15 @@ priv fn idle_run_once(spec: IdleSpec, cmd_rx: std.sync.Channel<IdleCmd>, mut pen
                     break .Retry
                 }
                 .Changed => {
-                    let ended_ok = try { link.idle_end()?; true } catch { _ => false }
-                    idle_notify_changed(spec.account, ev_tx, mail_tx, nudge_tx, host)
+                    let by = provider.wire_deadline(std.sys.Clock.now(), IDLE_FETCH_MS)
+                    let ended_ok = try {
+                        link.idle_end_while(|tick: u64| -> bool { tick < by && !cmd_rx.is_closed() && cmd_rx.len() == 0 })?
+                        true
+                    } catch { _ => false }
+                    let batch = if host != 0 && ended_ok && link.idle_grew() {
+                        idle_fetch(mut link, spec, selected, mut high, cmd_rx, by)
+                    } else { Option<post.SyncBatch>.None }
+                    idle_notify_changed(spec, move batch, ev_tx, mail_tx, nudge_tx, host)
                     if !ended_ok {
                         if announced { let _ = ev_tx.try_send(.Active { account: spec.account.clone(), active: false }) }
                         return .Retry
