@@ -207,8 +207,8 @@ priv fn idle_fetch(mut link: provider.ImapLink, spec: IdleSpec, box: provider.Im
     if batch.items.len() == 0 { .None } else { .Some(move batch) }
 }
 
-/// Only the SQLite owner can accept new UIDs. Wait for older operations on
-/// this account, then check the current epoch without advancing its checkpoint.
+/// An Inbox MOVE may be about to claim a new UID via COPYUID. Otherwise
+/// accept only new mail, leaving existing copies and the checkpoint to sync.
 fn idle_apply(mut db: sqlite.Db, mut state: IdleState, sched: AutoSync, logins: Vec<SignIn>, wait: Option<str>,
               path: post.PathState) -> bool needs { sqlite.SqliteSys, std.sys.Time, std.sys.Clock } fails { sqlite.SqliteError } {
     if state.arrivals.len() == 0 { return false }
@@ -218,7 +218,12 @@ fn idle_apply(mut db: sqlite.Db, mut state: IdleState, sched: AutoSync, logins: 
     for batch in move batches {
         let account = batch.account.clone()
         if wait is .Some(target) && (target == "" || target == account) { continue }
-        if imap_pending(sched, account) { state.arrivals.push(move batch); continue }
+        if imap_pending(sched, account) && post.has_row(mut db,
+            "SELECT 1 FROM intents WHERE account=?1 AND state='sending' AND verb='move' AND dest='INBOX'",
+            [.Text(account.clone())])? {
+            state.arrivals.push(move batch)
+            continue
+        }
         let live = false
         for login in logins {
             if login.account == account && login.kind == "imap" && login_place(login) == "INBOX" &&
@@ -234,8 +239,11 @@ fn idle_apply(mut db: sqlite.Db, mut state: IdleState, sched: AutoSync, logins: 
                 [.Text(account.clone())])? ?? 0
             let items = std.mem.replace(mut batch.items, [])
             for item in move items {
-                if item is .Mail(m) && m.uid > cp.high && m.uid.to_i64() > last &&
-                    post.message_rid(mut db, account, m.key)? is .None { batch.items.push(move item) }
+                let .Mail(m) = item else { continue }
+                if m.uid <= cp.high || m.uid.to_i64() <= last || post.message_rid(mut db, account, m.key)? is .Some(_) { continue }
+                if m.mid != "" && post.has_row(mut db, "SELECT 1 FROM messages WHERE account=?1 AND mid=?2",
+                    [.Text(account.clone()), .Text(m.mid.clone())])? { continue }
+                batch.items.push(move item)
             }
             if batch.items.len() != 0 { let _ = post.sync_apply(mut db, batch, wall_ms())? }
         } catch {
@@ -368,7 +376,8 @@ priv fn idle_run_once(spec: IdleSpec, cmd_rx: std.sync.Channel<IdleCmd>, mut pen
             }
         }
         if inner == .Interrupted {
-            let _ = try link.idle_end()
+            let by = provider.wire_deadline(std.sys.Clock.now(), IDLE_SLICE_MS)
+            let _ = try link.idle_end_while(|now: u64| -> bool { now < by })
             break .Interrupted
         }
         if inner == .Park || inner == .Throttled {
