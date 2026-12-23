@@ -10,6 +10,7 @@ pub enum Backend {
 pub enum Work {
     ResumeDraft { owner: str, id: str }
     CheckIncoming
+    PauseIncoming
     DesktopCheck { automatic: bool }
     ImapReady
     FolderRead { account: str, folder: str }
@@ -299,6 +300,7 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
         }
         let work = try { rx.recv()? } catch { std.sync.ChannelClosed {} => break }
         let scheduled_check = false
+        if work is .PauseIncoming { sched.enabled = false }
         if imap.enabled && work is .DesktopCheck { automatic } {
             sched.enabled = automatic
             let path_now = post.path_state(mut db)?
@@ -325,7 +327,7 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
         let online_now = post.path_state(mut db)?.path != "Offline"
         let result = match move work {
             .Reconnect => continue
-            .ImapReady => {
+            .ImapReady | .PauseIncoming => {
                 idle_reconcile(mut idle_state, idle_ctl, logins, sched.enabled && online_now && !post.path_state(mut db)?.limited())
                 due = desktop_wake(mut db, logins, sched, mut age, !online_now)?
                 if !emit_mail(tx, host, due.event()) { break }
@@ -500,7 +502,7 @@ priv fn service_loop(endpoint: str, grant: str, rx: std.sync.Channel<Work>, tx: 
     if !emit_mail(tx, host, .Ready) { return }
     loop {
         match rx.try_recv() {
-            .Ok(.Reconnect) | .Ok(.ImapReady) => continue
+            .Ok(.Reconnect) | .Ok(.ImapReady) | .Ok(.PauseIncoming) => continue
             .Ok(.File { job, draft, revision }) => {
                 let result = if file_command(job, draft, revision) is .Some(cmd) {
                     let first = remote_answer(mut link, cmd, rx, tx, host)?
