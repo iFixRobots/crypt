@@ -70,10 +70,10 @@ priv fn receive_mail(mut p: Pump, mut s: Shell, event: MailEvent) needs { Native
         .Sessions { online, authorized, incoming, writable, signed, blocked } => {
             autosync_apply_sessions(mut s, online, authorized, incoming, writable, signed, blocked)
         }
-        .WakeAt { at } => {
+        .WakeAt { at, incoming } => {
             p.wake_at = at
-            if s.automatic && at != 0 && (s.next_incoming == 0 || at < s.next_incoming) {
-                s.next_incoming = at
+            if s.automatic && incoming != 0 && (s.next_incoming == 0 || incoming < s.next_incoming) {
+                s.next_incoming = incoming
             }
         }
         .IdleNudge => {
@@ -90,7 +90,7 @@ priv fn receive_mail(mut p: Pump, mut s: Shell, event: MailEvent) needs { Native
             p.checking = false
             let v = json_value(result)
             let next = wire_num(v, "next")
-            if next != 0 { s.next_incoming = next }
+            if next != 0 && s.next_incoming != 1 { s.next_incoming = next }
             let ok = word(v, "ok")
             if ok == "Changed" { red_refresh(mut s) }
             else if ok == "NoChange" { request(mut s, .Directory) }
@@ -277,7 +277,9 @@ fn pump(mut p: Pump, mut s: Shell, mut w: ui.slab.Window<Act>, tx: std.sync.Sink
                     }
                     return true
                 }
-                if s.net.flying is .Some(r) && r.kind is .FolderRead { account, folder, .. } {
+                if s.net.flying is .Some(r) && r.kind is .CheckMail {
+                    Work.DesktopCheck { automatic: s.automatic }
+                } else if s.net.flying is .Some(r) && r.kind is .FolderRead { account, folder, .. } {
                     Work.FolderRead { account: account.clone(), folder: folder.clone() }
                 } else if s.net.flying is .Some(r) && r.kind is .UploadDraft { account, id, revision } {
                     Work.UploadDraft { account: account.clone(), id: id.clone(), revision }

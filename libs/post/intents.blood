@@ -475,20 +475,36 @@ priv fn wi_dest_lost(mut db: sqlite.Db, account: str, verb: IntentVerb, dest: st
     false
 }
 
+/// Keep the scheduler and the durable claim on the same set of messages.
+/// A destructive operation under review must not hold up unrelated edits.
+pub const INTENTS_TRASH_REVIEW: u64 = 50
+
+const WI_READY: str = "FROM intents i WHERE i.account=?1 AND i.state='queued'
+    AND NOT EXISTS (SELECT 1 FROM intents e WHERE e.rid=i.rid AND e.id<i.id
+        AND e.state IN ('queued','sending','uncertain'))"
+
+const WI_AUTOMATIC: str = "i.op NOT IN (
+    SELECT q.op FROM intents q
+    WHERE q.account=?1 AND q.state='queued' AND (q.verb='trash' OR
+        (q.verb='move' AND EXISTS (SELECT 1 FROM places p
+            WHERE p.account=q.account AND p.key=q.dest AND p.role='trash')))
+    GROUP BY q.op HAVING count(*) > ?2)"
+
+pub fn intents_ready_since(mut db: sqlite.Db, account: str) -> Option<i64>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    find_int(mut db, "SELECT i.created_ms ${WI_READY} AND ${WI_AUTOMATIC} ORDER BY i.created_ms LIMIT 1",
+        [.Text(account.clone()), .UInt(INTENTS_TRASH_REVIEW)])?
+}
+
 /// The queued intents of `account` whose turn it is, oldest first, at most `limit`: none
 /// while an earlier one of the same message is unresolved.
 priv fn wi_next_rows(mut db: sqlite.Db, account: str, limit: u64, cutoff_ms: u64) -> Vec<wi_IntentRow> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     let rows: Vec<wi_IntentRow> = []
     let st = db.prepare("SELECT i.id, i.op, i.cid, i.undo, i.verb, i.dest, i.state, i.attempt
-        FROM intents i
-        WHERE i.account = ?1 AND i.state = 'queued' AND (?3 = 0 OR i.created_ms <= ?3)
-            AND NOT EXISTS (
-                SELECT 1 FROM intents e
-                WHERE e.rid = i.rid AND e.id < i.id AND e.state IN ('queued', 'sending', 'uncertain')
-            )
-        ORDER BY i.id ASC LIMIT ?2")?
+        ${WI_READY} AND (?3 = 0 OR (i.created_ms <= ?3 AND ${WI_AUTOMATIC}))
+        ORDER BY i.id ASC LIMIT ?4")?
     defer { let _ = try st.close() }
-    bind(mut st, [.Text(account.clone()), .UInt(limit), .UInt(cutoff_ms)])?
+    bind(mut st, [.Text(account.clone()), .UInt(INTENTS_TRASH_REVIEW), .UInt(cutoff_ms), .UInt(limit)])?
     while st.step()? {
         rows.push(wi_IntentRow {
             id: st.int(0)?,
