@@ -210,10 +210,8 @@ fn wire_view_json(s: Shell, epoch: u64, more: bool, keep: bool) -> str {
 fn wire_view_from(s: Shell, epoch: u64, after: str, limit: u64) -> str {
     let scope = wire_scope(s.list.scope)
     let tab = wire_optional(s.list.tab)
-    let route = "{\"scope\":${scope},\"stack\":null,\"all\":false,\"tab\":${tab},\"more\":false,\"open\":[]}"
+    let route = "{\"scope\":${scope},\"stack\":null,\"all\":true,\"tab\":${tab},\"more\":false,\"open\":[]}"
     let preset = std.json.encode(ui_view_preset(s))
-    // The active layout chooses the server preset ("splits" by default: an inbox as its splits,
-    // any other place as one list, both newest first under their days).
     "{\"View\":{\"preset\":${preset},\"route\":${route},\"epoch\":${epoch},\"after\":${after},\"limit\":${limit},\"at_revision\":null}}"
 }
 
