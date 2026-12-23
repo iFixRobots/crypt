@@ -190,7 +190,8 @@ priv fn imap_write_result(account: str, move ops: Vec<post.Intent>, move answer:
 priv fn imap_write_job(login: SignIn, move ops: Vec<post.Intent>, jobs: std.sync.Channel<ImapJob>,
                        done: std.sync.Channel<ImapResult>, commands: std.sync.Channel<Work>) -> Option<ImapJob>
     needs { provider.MailWire, std.sys.Clock, std.sys.Time, std.sys.Sleep } {
-    let batch = move ops
+    let batch: Vec<post.Intent> = []
+    batch = move ops
     let link = try {
         if commands.is_closed() || !imap_session_live(login) { fail provider.ProviderError.Offline }
         imap_connect_job(login)?
@@ -212,8 +213,9 @@ priv fn imap_write_job(login: SignIn, move ops: Vec<post.Intent>, jobs: std.sync
         let by = std.sys.Clock.now() + IMAP_STANDBY_MS * 1_000_000
         let job = loop {
             if commands.is_closed() || std.sys.Clock.now() >= by || !imap_session_live(login) { return .None }
-            match jobs.try_recv() {
-                .Ok(j) => break move j
+            let received = jobs.try_recv()
+            match move received {
+                .Ok(j) => break j
                 .Err(.Closed) => return .None
                 .Err(.Empty) => std.sys.Sleep.sleep(50_000_000)
             }
@@ -266,8 +268,11 @@ fn imap_worker(jobs: std.sync.Channel<ImapJob>, done: std.sync.Channel<ImapResul
     needs { provider.MailWire, std.sys.Clock, std.sys.Time, std.sys.Sleep } {
     let pending: Option<ImapJob> = .None
     loop {
-        let job = if std.mem.replace(mut pending, .None) is .Some(j) { move j }
-            else { try { jobs.recv()? } catch { std.sync.ChannelClosed {} => break } }
+        let queued = std.mem.replace(mut pending, .None)
+        let job = match move queued {
+            .Some(j) => j
+            .None => try { jobs.recv()? } catch { std.sync.ChannelClosed {} => break }
+        }
         match move job {
             .Release => ()
             .Prepare { login } => pending = imap_write_job(login, [], jobs, done, commands)
