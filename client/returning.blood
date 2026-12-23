@@ -87,7 +87,7 @@ fn place_directory(mut s: Shell) {
     // The first View is already queued after Directory. It is serialized only
     // when popped; this is a local resume, not an explicit provider folder read.
     s.list.scope = move scope
-    s.list.tab = s.prefs.session.tab.clone()
+    if s.prefs.inbox_tabs { s.list.tab = s.prefs.session.tab.clone() }
     // A saved tab is only meaningful in its original inbox. A pin may
     // return to its old inbox only if it still belongs to that inbox.
     if tabs_inbox(s, s.list.scope) {
