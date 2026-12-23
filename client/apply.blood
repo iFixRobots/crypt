@@ -56,6 +56,9 @@ fn record_change(mut db: sqlite.Db, op: post.Intent, answers: Vec<provider.Targe
             if parts is .Some(p) && p.mailbox_key == op.to && p.validity > 0 && p.uid > 0 {
                 moved.key = key.clone()
                 moved.uid = p.uid
+                if answers[index].moved_from is .Some(row) && row.uid == op.uid {
+                    moved.flags = .Some(post.SyncSeen { uid: p.uid, unread: row.unread, starred: row.starred })
+                }
             } else { state = .Uncertain }
         } else if count > 1 && op.verb is .Move && state is .Changed {
             // A partial COPYUID says nothing about the omitted target. Keep its local copy.

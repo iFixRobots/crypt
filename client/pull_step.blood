@@ -334,8 +334,13 @@ pub fn active_pull_begin(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: 
             let progress = post.sync_progress(mut db, account, selected)?
             let known = imap_known(mut db, account, selected, progress.validity)?
             let slot = imap_free_slot(sched, true)
+            let idx = pace_index(mut sched, account)
+            let filed = if selected == "INBOX" && now_ms >= sched.paces[idx].last_filed_ms + AUTOSYNC_INTERVAL_MS {
+                let (folders, next) = post.filed_folders(mut db, account, sched.paces[idx].filed_after, provider.IMAP_PEEK_CHUNK)?
+                ImapFiled { folders, next, due: true }
+            } else { ImapFiled {} }
             login.smtp_secret = ""
-            if !imap_start(imap, mut sched, account, slot, .Read { login, checkpoint: progress.checkpoint, known }) {
+            if !imap_start(imap, mut sched, account, slot, .Read { login, checkpoint: progress.checkpoint, known, filed }) {
                 fail provider.ProviderError.Offline
             }
             return (true, post.revision(mut db)? != rev)

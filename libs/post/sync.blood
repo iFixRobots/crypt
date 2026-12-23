@@ -554,6 +554,90 @@ pub fn sy_progress(mut db: sqlite.Db, account: str, place: str) -> SyncProgress 
     }
 }
 
+@derive(Clone)
+pub struct FiledCursor {
+    place: str = ""
+    uid: u32 = 0
+}
+
+pub struct FiledFolder {
+    place: str
+    remote: str
+    validity: u32
+    epoch: i64
+    flags: Vec<SyncSeen> = []
+}
+
+/// Only copies already on disk. A destination can have COPYUIDs before it has
+/// a stream. A flag check must neither start that stream nor fetch its history.
+pub fn filed_folders(mut db: sqlite.Db, account: str, after: FiledCursor, limit: u64) -> (Vec<FiledFolder>, FiledCursor)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let folders: Vec<FiledFolder> = []
+    let cursor = FiledCursor {}
+    let st = db.prepare("SELECT c.place, p.remote, c.uid, c.key, c.unread, c.starred, c.epoch, coalesce(s.validity, 0)
+        FROM copies c JOIN places p ON p.account=c.account AND p.key=c.place
+        LEFT JOIN streams s ON s.account=c.account AND s.place=c.place
+        WHERE c.account=?1 AND c.place IN (SELECT key FROM places WHERE account=?1 AND role IN ('archive','trash'))
+          AND (c.place,c.uid)>(?2,?3) AND c.uid BETWEEN 1 AND 4294967295
+          AND c.epoch=coalesce(s.epoch,0) AND coalesce(s.resetting,0)=0
+        ORDER BY c.place,c.uid LIMIT ?4")?
+    defer { let _ = try st.close() }
+    bind(mut st, [.Text(account.clone()), .Text(after.place.clone()), .UInt(after.uid.to_u64()), .UInt(limit + 1)])?
+    let n: u64 = 0
+    while st.step()? {
+        if n == limit { return (move folders, move cursor) }
+        let place = st.text(0)?
+        let uid = st.u64(2)?.to_u32()
+        let validity = imap_copy_validity(st.text(3)?, place, uid) ?? 0
+        let current = st.u64(7)?
+        if validity != 0 && (current == 0 || current == validity.to_u64()) {
+            let i = folders.len()
+            if i == 0 || folders[i-1].place != place || folders[i-1].validity != validity {
+                if i == 2 { return (move folders, move cursor) }
+                folders.push(FiledFolder { place: place.clone(), remote: st.text(1)?, validity, epoch: st.int(6)? })
+            }
+            let last = folders.len() - 1
+            folders[last].flags.push(SyncSeen { uid, unread: st.int(4)? != 0, starred: st.int(5)? != 0 })
+        }
+        cursor = FiledCursor { place, uid }
+        n += 1
+    }
+    (move folders, FiledCursor {})
+}
+
+/// A successful EXAMINE can correct flags only for a copy still in the same
+/// folder and epoch. Missing UIDs are not evidence of a move to any particular folder.
+pub fn sync_filed_flags(mut db: sqlite.Db, account: str, changes: Vec<FiledFolder>)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if changes.len() == 0 { return }
+    tr_begin(mut db, true)?
+    errdefer rollback_quiet(mut db)
+    if remote_gate(mut db, account)? != RemoteKind.Imap { fail invalid() }
+    let report = SyncReport {}
+    let touched = sy_touched_new()
+    for folder in changes {
+        let stream = sy_load_stream(mut db, account, folder.place)?
+        if stream.resetting || stream.epoch != folder.epoch ||
+            (stream.found && stream.validity != folder.validity) { continue }
+        if !has_row(mut db, "SELECT 1 FROM places WHERE account=?1 AND key=?2 AND remote=?3 AND role IN ('archive','trash')",
+            [.Text(account.clone()), .Text(folder.place.clone()), .Text(folder.remote.clone())])? { continue }
+        for row in folder.flags {
+            let key = "${folder.place}:${folder.validity}:${row.uid}"
+            let .Some(rid) = find_int(mut db, "UPDATE copies SET unread=?6, starred=?7
+                WHERE account=?1 AND key=?2 AND place=?3 AND uid=?4 AND epoch=?5
+                  AND (unread<>?6 OR starred<>?7)
+                  AND NOT EXISTS (SELECT 1 FROM intents i WHERE i.rid=copies.rid AND i.state IN ('queued','sending','uncertain'))
+                RETURNING rid",
+                [.Text(account.clone()), .Text(key), .Text(folder.place.clone()), .UInt(row.uid.to_u64()),
+                 .Int(folder.epoch), .Bool(row.unread), .Bool(row.starred)])? else { continue }
+            sy_restate_msg(mut db, rid, mut report, mut touched)?
+        }
+    }
+    sy_refresh_all(mut db, touched)?
+    if report.changed != 0 { let _ = bump(mut db)? }
+    tr_commit(mut db)?
+}
+
 /// Known IMAP UIDs and provider flags for `place` under its current stream epoch, ascending by UID.
 pub fn sy_known(mut db: sqlite.Db, account: str, place: str) -> Vec<SyncSeen> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     let kind: RemoteKind = remote_gate(mut db, account)?

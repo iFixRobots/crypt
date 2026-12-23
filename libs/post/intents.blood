@@ -197,8 +197,16 @@ priv fn wi_apply_copy_done(mut db: sqlite.Db, row: wi_SettleRow, verb: IntentVer
                     exec(mut db, "DELETE FROM copies WHERE cid = ?1", [.Int(row.cid)])?
                 } else {
                     let ep: i64 = stream_epoch(mut db, row.account, row.dest)?
-                    exec(mut db, "UPDATE copies SET key = ?2, uid = ?3, place = ?4, epoch = ?5 WHERE cid = ?1",
-                        [.Int(row.cid), .Text(moved.key.clone()), .UInt(moved.uid.to_u64()), .Text(row.dest.clone()), .Int(ep)])?
+                    let unread: sqlite.Value = .Null
+                    let starred: sqlite.Value = .Null
+                    if moved.flags is .Some(flags) && flags.uid == moved.uid {
+                        unread = .Bool(flags.unread)
+                        starred = .Bool(flags.starred)
+                    }
+                    exec(mut db, "UPDATE copies SET key = ?2, uid = ?3, place = ?4, epoch = ?5,
+                        unread = coalesce(?6, unread), starred = coalesce(?7, starred) WHERE cid = ?1",
+                        [.Int(row.cid), .Text(moved.key.clone()), .UInt(moved.uid.to_u64()), .Text(row.dest.clone()), .Int(ep),
+                         move unread, move starred])?
                 }
             } else {
                 exec(mut db, "DELETE FROM copies WHERE cid = ?1", [.Int(row.cid)])?
