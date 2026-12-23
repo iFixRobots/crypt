@@ -67,7 +67,17 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
     if ro_path.len() == 0 { ro_tx.close() }
     let cache = if l.mode is .Window | .Capture { photo_file(b) } else { "" }
     let mail_path = if b is .Local { path, .. } && cache != "" { path.clone() } else { "" }
-    let code: u8 = scope(max_concurrency = 8) {
+    let imap = ImapPool.new(run_idle && !ro)
+    let code: u8 = scope(max_concurrency = 11) {
+        let imap_a = fork {
+            if imap.enabled { provide { provider.NativeMailWire } { imap_worker(imap.a, imap.done, commands) } }
+        }
+        let imap_b = fork {
+            if imap.enabled { provide { provider.NativeMailWire } { imap_worker(imap.b, imap.done, commands) } }
+        }
+        let imap_c = fork {
+            if imap.enabled { provide { provider.NativeMailWire } { imap_worker(imap.c, imap.done, commands) } }
+        }
         let reader_worker = fork {
             if ro_path.len() > 0 {
                 serve_read_snapshot(ro_path, ro_commands, ro_mail_tx, ro_fb_tx, host)
@@ -79,7 +89,7 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
         let looker = fork { photo_looker(looks, told, host, cache, mail_path) }
         let worker = fork {
             provide { provider.NativeMailWire } {
-                serve_mail_with_idle(b, logins, auto_online, commands, replies, host, mode, ro, idle_ctl_tx, idle_ev_ch, embed_svc, svc_ans_tx)
+                serve_mail_with_idle(b, logins, auto_online, commands, replies, host, mode, ro, idle_ctl_tx, idle_ev_ch, embed_svc, svc_ans_tx, imap)
             }
         }
         let svc_fwd = fork {
@@ -133,6 +143,10 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
         provider.NativeMail.cancel_all()
         let _ = reader_worker.join()
         let _ = worker.join()
+        imap.close()
+        let _ = imap_a.join()
+        let _ = imap_b.join()
+        let _ = imap_c.join()
         let _ = svc_fwd.join()
         let _ = svc_task.join()
         let _ = pictures.join()
@@ -141,6 +155,7 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
         let _ = bg.join()
         result
     }
+    ImapPool.release(move imap)
     fetch.release()
     delivered.release()
     look.release()

@@ -49,6 +49,7 @@ priv fn google_browser(listener: std.os.Fd, mut attempt: provider.ConsentAttempt
     while waiting {
         let answer = try { rx.recv()? } catch { std.sync.ChannelClosed {} => return "Cancelled" }
         match move answer {
+            .ImapReady => continue
             .GoogleDecision { ticket: t, accept } => {
                 decision = if t == ticket && accept { "" } else { "Cancelled" }
                 waiting = false

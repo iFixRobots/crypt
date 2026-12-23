@@ -125,9 +125,7 @@ fn imap_resume(progress: post.SyncProgress) -> str {
     if progress.resetting { "${progress.validity}:0:0" } else { progress.checkpoint.clone() }
 }
 
-fn pull_imap(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn, mut result: Transfer)
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
-    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+fn imap_places(link: provider.ImapLink, login: SignIn) -> (Vec<post.Place>, str, str) fails { provider.ProviderError } {
     let places: Vec<post.Place> = []
     let selected = ""
     let name = ""
@@ -140,17 +138,30 @@ fn pull_imap(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn, mut 
         places.push(post.Place { key, remote: folder.name.clone(), name: folder.name.clone(), role })
     }
     if selected == "" { fail provider.ProviderError.Gone }
-    result.labels = post.sync_places(mut db, login.account, places, false, wall_ms())?
-    let progress = post.sync_progress(mut db, login.account, selected)?
+    (places, selected, name)
+}
+
+fn imap_known(mut db: sqlite.Db, account: str, selected: str, validity: u32) -> Vec<provider.ImapSeen>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, post.Fault } {
     let known: Vec<provider.ImapSeen> = []
-    for row in post.sync_known(mut db, login.account, selected)? {
+    for row in post.sync_known(mut db, account, selected)? {
         known.push(provider.ImapSeen { uid: row.uid, unread: row.unread, starred: row.starred })
     }
-    for key in post.unreadable_known(mut db, login.account, selected)? {
-        if provider.imap_key_parts(key) is .Some(part) && part.validity == progress.validity && part.mailbox_key == selected {
+    for key in post.unreadable_known(mut db, account, selected)? {
+        if provider.imap_key_parts(key) is .Some(part) && part.validity == validity && part.mailbox_key == selected {
             known.push(provider.ImapSeen { uid: part.uid, unread: false, starred: false })
         }
     }
+    known
+}
+
+fn pull_imap(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn, mut result: Transfer)
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    let (places, selected, name) = imap_places(link, login)?
+    result.labels = post.sync_places(mut db, login.account, places, false, wall_ms())?
+    let progress = post.sync_progress(mut db, login.account, selected)?
+    let known = imap_known(mut db, login.account, selected, progress.validity)?
     let pulled = link.sync(name, selected, imap_resume(progress), known)?
     if pulled.validity == 0 { fail provider.ProviderError.Protocol }
     if pulled.reset && login.head_only { fail provider.ProviderError.InvalidCheckpoint }

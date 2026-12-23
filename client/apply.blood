@@ -72,6 +72,47 @@ fn finish_imap_group(mut db: sqlite.Db, ops: Vec<post.Intent>, outcome: post.Int
     }
 }
 
+struct ImapAnswer {
+    answers: Vec<provider.TargetResult> = []
+    failed: Option<post.IntentOutcome> = .None
+    refused_login: bool = false
+}
+
+fn imap_command(mut link: provider.ImapLink, ops: Vec<post.Intent>) -> ImapAnswer
+    needs { provider.MailWire, std.sys.Clock } {
+    let op = ops[0]
+    let .Some(change) = mutation(op, true) else { return ImapAnswer { failed: .Some(.NotSent) } }
+    // A freshly moved copy can have a COPYUID before the destination's first pull.
+    let .Some(source) = provider.imap_key_parts(op.key) else { return ImapAnswer { failed: .Some(.Conflict) } }
+    if source.mailbox_key != op.place || source.uid != op.uid || source.uid == 0 || source.validity == 0 {
+        return ImapAnswer { failed: .Some(.Conflict) }
+    }
+    let place = provider.ImapPlace { mailbox: op.remote.clone(), key: op.place.clone(), validity: source.validity }
+    let uids: Vec<u32> = []
+    for item in ops { uids.push(item.uid) }
+    try {
+        ImapAnswer { answers: link.apply(place, uids, change, op.to)? }
+    } catch {
+        err => {
+            let outcome: post.IntentOutcome = match err {
+                .InvalidCheckpoint => .Conflict
+                .Unsupported => .Denied
+                .Uncertain => .Uncertain
+                _ => .NotSent
+            }
+            ImapAnswer { failed: .Some(outcome), refused_login: err is .Authorization }
+        }
+    }
+}
+
+fn settle_imap(mut db: sqlite.Db, ops: Vec<post.Intent>, reply: ImapAnswer, mut result: Transfer)
+    needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    if reply.failed is .Some(outcome) { return finish_imap_group(mut db, ops, outcome, mut result)? }
+    for i in 0..ops.len() {
+        let _ = record_change(mut db, ops[i], reply.answers, i, ops.len(), mut result)?
+    }
+}
+
 /// Claim only the targets of one UID command. A connection failure must never
 /// leave later, unattempted commands looking like ambiguous writes.
 fn apply_imap(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn, mut result: Transfer)
@@ -81,40 +122,9 @@ fn apply_imap(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn, mut
             else { std.num.min<u64>(AUTOSYNC_CHANGE_BATCH, result.change_limit - result.applied) }
         let ops = post.intents_claim_ready(mut db, login.account, limit, wall_ms(), result.change_cutoff_ms, true)?
         if ops.len() == 0 { break }
-        let op = ops[0]
-        let .Some(change) = mutation(op, true) else {
-            finish_imap_group(mut db, ops, .NotSent, mut result)?
-            break
-        }
-        // A freshly moved copy has a COPYUID before its destination has
-        // ever been pulled. SELECT must match that exact UIDVALIDITY.
-        let .Some(source) = provider.imap_key_parts(op.key) else {
-            finish_imap_group(mut db, ops, .Conflict, mut result)?
-            break
-        }
-        if source.mailbox_key != op.place || source.uid != op.uid || source.uid == 0 || source.validity == 0 {
-            finish_imap_group(mut db, ops, .Conflict, mut result)?
-            break
-        }
-        let place = provider.ImapPlace { mailbox: op.remote.clone(), key: op.place.clone(), validity: source.validity }
-        let uids: Vec<u32> = []
-        for item in ops { uids.push(item.uid) }
-        let answers = try { link.apply(place, uids, change, op.to)? } catch {
-            err => {
-                let outcome: post.IntentOutcome = match err {
-                    .InvalidCheckpoint => .Conflict
-                    .Unsupported => .Denied
-                    .Uncertain => .Uncertain
-                    _ => .NotSent
-                }
-                finish_imap_group(mut db, ops, outcome, mut result)?
-                if err is .Authorization { fail provider.ProviderError.Authorization }
-                break
-            }
-        }
-        for i in 0..ops.len() {
-            let _ = record_change(mut db, ops[i], answers, i, ops.len(), mut result)?
-        }
+        let reply = imap_command(mut link, ops)
+        settle_imap(mut db, ops, reply, mut result)?
+        if reply.refused_login { fail provider.ProviderError.Authorization }
         if result.unresolved > 0 || result.change_cutoff_ms != 0 { break }
     }
 }
