@@ -283,6 +283,7 @@ pub struct Reader {
     /// The lines of a title with emoji in it (emoji.blood).
     heading: Heading = Heading {}
     loading: bool = false
+    before_mark: bool = false
     fault: str = ""
     total: u64 = 0
     messages: Vec<Message> = []

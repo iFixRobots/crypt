@@ -99,6 +99,7 @@ priv fn receive_mail(mut p: Pump, mut s: Shell, event: MailEvent) needs { Native
             p.ro_ready = true
             if p.reader is .Some(r) {
                 wire_finish(mut s, r, result)
+                s.reader.before_mark = false
                 p.reader = .None
             } else {
                 p.waiting = false
@@ -136,6 +137,13 @@ priv fn receive_mail(mut p: Pump, mut s: Shell, event: MailEvent) needs { Native
     }
 }
 
+priv fn reader_mark(kind: ReqKind, key: Key) -> bool {
+    if kind is .Mail { key: other, verb, .. } && other.same(key) {
+        return verb is .Read { .. } || verb is .Star { .. }
+    }
+    false
+}
+
 priv fn reader_can_pass(kind: ReqKind, key: Key) -> bool {
     match kind {
         .Find { ask: .Body { .. } } | .Find { ask: .Step { .. } } => false
@@ -154,9 +162,11 @@ priv fn reader_can_pass(kind: ReqKind, key: Key) -> bool {
 priv fn pump_reader(mut p: Pump, mut s: Shell, ro_tx: std.sync.Sink<Work>) {
     if !p.ro_ready || !p.ro_open || !s.reader.open || s.net.queue.len() == 0 { return }
     let .Some(active) = s.net.flying else { return }
-    if !reader_can_pass(active.kind, s.reader.key) { return }
+    let marking = reader_mark(active.kind, s.reader.key)
+    if !marking && !reader_can_pass(active.kind, s.reader.key) { return }
     for pick in 0..s.net.queue.len() {
         let r = s.net.queue[pick]
+        if reader_mark(r.kind, s.reader.key) { marking = true; continue }
         if r.kind is .View { .. } || reader_can_pass(r.kind, s.reader.key) { continue }
         let key = match r.kind {
             .Reader { key } => {
@@ -176,7 +186,12 @@ priv fn pump_reader(mut p: Pump, mut s: Shell, ro_tx: std.sync.Sink<Work>) {
         match ro_tx.try_send(Work.Command { json }) {
             .Ok(_) => {
                 if r.kind is .FindHere { .. } { rf_sent(mut s) }
-                p.reader = .Some(s.net.queue.remove(pick) ?? Req {})
+                if marking && r.kind is .Reader { .. } {
+                    s.reader.before_mark = true
+                    p.reader = .Some(r.clone())
+                } else {
+                    p.reader = .Some(s.net.queue.remove(pick) ?? Req {})
+                }
                 s.net.sent += 1
             }
             .Err(.Closed) => p.ro_open = false
@@ -233,6 +248,7 @@ fn pump(mut p: Pump, mut s: Shell, mut w: ui.slab.Window<Act>, tx: std.sync.Sink
         if p.reader is .Some(r) {
             if p.fault == "" { return true }
             wire_finish(mut s, r, "{\"err\":${std.json.encode(p.fault)}}")
+            s.reader.before_mark = false
             p.reader = .None
         }
         if !p.waiting {
