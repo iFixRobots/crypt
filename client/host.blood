@@ -139,7 +139,7 @@ priv fn receive_mail(mut p: Pump, mut s: Shell, event: MailEvent) needs { Native
 
 priv fn reader_can_pass(kind: ReqKind, key: Key) -> bool {
     match kind {
-        .Find { ask: .Body { .. } } => false
+        .Find { ask: .Body { .. } } | .Find { ask: .Step { .. } } => false
         .Directory | .CheckMail | .Foreground { .. } | .Network { .. } | .InboxCheck { .. }
         | .FolderRead { .. } | .Pictures { .. } | .Quiet { ask: .Lists } | .Beacon { .. }
         | .Find { .. } | .Search { .. } | .ServerQuery { .. } | .Meet { ask: .Facts { .. } } => true
@@ -158,13 +158,17 @@ priv fn pump_reader(mut p: Pump, mut s: Shell, ro_tx: std.sync.Sink<Work>) {
     if !reader_can_pass(active.kind, s.reader.key) { return }
     for pick in 0..s.net.queue.len() {
         let r = s.net.queue[pick]
-        if r.kind is .View { keep: true, .. } || reader_can_pass(r.kind, s.reader.key) { continue }
+        if r.kind is .View { .. } || reader_can_pass(r.kind, s.reader.key) { continue }
         let key = match r.kind {
             .Reader { key } => {
-                if !s.reader.loading { return }
+                if !s.reader.loading { continue }
                 key.clone()
             }
-            .Find { ask: .Body { key, .. } } => key.clone()
+            .FindHere { key } => {
+                if rf_stale(s, key, r.epoch) { continue }
+                key.clone()
+            }
+            .Find { ask: .Body { key, .. } } | .Find { ask: .Step { key, .. } } => key.clone()
             _ => return
         }
         if r.epoch != s.reader.epoch { continue }
@@ -172,6 +176,7 @@ priv fn pump_reader(mut p: Pump, mut s: Shell, ro_tx: std.sync.Sink<Work>) {
         let json = wire_command(s, r)
         match ro_tx.try_send(Work.Command { json }) {
             .Ok(_) => {
+                if r.kind is .FindHere { .. } { rf_sent(mut s) }
                 p.reader = .Some(s.net.queue.remove(pick) ?? Req {})
                 s.net.sent += 1
             }
@@ -323,7 +328,8 @@ fn pump(mut p: Pump, mut s: Shell, mut w: ui.slab.Window<Act>, tx: std.sync.Sink
                 let sent_ro = false
                 let use_ro = p.ready && p.ro_open && !blocking && match s.net.flying {
                     .Some(r) => match r.kind {
-                        .Reader { .. } | .FindHere { .. } | .View { .. } | .Find { ask: .Body { .. } } => true
+                        .Reader { .. } | .FindHere { .. } | .View { .. }
+                        | .Find { ask: .Body { .. } } | .Find { ask: .Step { .. } } => true
                         _ => false
                     }
                     .None => false
