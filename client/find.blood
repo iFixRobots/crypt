@@ -804,8 +804,10 @@ fn find_unfold(mut s: Shell, i: u64) {
     let state = s.reader.messages[i].state
     if state == TextState.NotFetched && s.reader.messages[i].fetch_tries == 0 {
         red_fetch(mut s, i)
-    } else if state == TextState.Here && s.reader.messages[i].html == "" && !s.find.bodied {
+    } else if (state == TextState.Here || s.reader.messages[i].has_html) &&
+            s.reader.messages[i].html == "" && !s.find.bodied {
         s.find.bodied = true
+        if rh_body_asked(s, s.reader.messages[i].id) { return }
         let key = s.reader.key.clone()
         let message = s.reader.messages[i].id.clone()
         request(mut s, .Find { ask: .Body { key, message } })
@@ -822,14 +824,14 @@ fn find_body(mut s: Shell, key: Key, message: str, data: std.json.Value) {
     if s.reader.messages[i].html != "" { return }
     s.reader.messages[i].html = move html
     s.reader.messages[i].state = TextState.Here
+    s.reader.messages[i].doc_ready = false
+    if !s.reader.messages[i].open { return }
     rich_set(mut s.reader.messages[i])
     // A long conversation's formatted text comes after its messages (reader_history.blood):
     // the frame's room is kept then as it is when the two come together, the hit or the
     // newest message keeping its place.
-    if s.reader.tail {
-        let keep = if message == s.find.target { i } else { s.reader.messages.len() - 1 }
-        red_fold(mut s.reader.messages, keep)
-    }
+    let keep = if s.reader.tail && message != s.find.target { s.reader.messages.len() - 1 } else { i }
+    red_fold(mut s.reader.messages, keep)
 }
 
 /// Scrolls the conversation so the hit's message stands at the top of the pane, in the frame

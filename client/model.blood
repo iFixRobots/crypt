@@ -223,6 +223,7 @@ pub struct Message {
     text: str = ""
     /// The sender's HTML when the service sent it: read through `page`, never shown raw.
     html: str = ""
+    has_html: bool = false
     /// `html` as the page its sender made (mail_page.blood), when that is what is read. It is read
     /// once, when the message is first unfolded with its text here, laid out again for another
     /// width, and kept across re-reads of the conversation.

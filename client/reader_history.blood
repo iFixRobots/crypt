@@ -112,17 +112,24 @@ pub fn rh_bodies(mut s: Shell, data: std.json.Value) {
     for i in 0..n {
         let header = field(wire_at(data, i), "header")
         if i + 1 != n && !wire_flag(header, "unread") { continue }
-        if word(header, "mime") != "text/html" { continue }
         let id = word(header, "id")
         let .Some(j) = find_message(s, id) else { continue }
-        if !s.reader.messages[j].open || s.reader.messages[j].html != "" || rh_body_asked(s, id) { continue }
-        let key = s.reader.key.clone()
-        request(mut s, .Find { ask: .Body { key, message: id } })
+        rh_body(mut s, j)
     }
+}
+
+fn rh_body(mut s: Shell, i: u64) {
+    let msg = s.reader.messages[i]
+    if !msg.open || !msg.has_html || msg.html != "" || msg.plain_mode || rh_body_asked(s, msg.id) { return }
+    let message = msg.id.clone()
+    let key = s.reader.key.clone()
+    request(mut s, .Find { ask: .Body { key, message } })
 }
 
 /// Whether a message's formatted text is already waiting to be asked for.
 fn rh_body_asked(s: Shell, message: str) -> bool {
+    if s.net.flying is .Some(q) && q.epoch == s.reader.epoch &&
+        q.kind is .Find { ask: .Body { message: other, .. } } && other == message { return true }
     for q in s.net.queue {
         if q.epoch != s.reader.epoch { continue }
         if q.kind is .Find { ask: .Body { message: other, .. } } && other == message { return true }
@@ -250,6 +257,7 @@ fn rh_refresh(mut s: Shell, data: std.json.Value) {
     for i in 0..length(data) {
         let msg = wire_message(wire_at(data, i), s.clock)
         let .Some(j) = find_message(s, msg.id) else { continue }
+        s.reader.messages[j].has_html = msg.has_html
         let changed = s.reader.messages[j].text != msg.text
         if changed {
             s.reader.messages[j].text = msg.text.clone()
@@ -268,6 +276,7 @@ fn rh_refresh(mut s: Shell, data: std.json.Value) {
             rich_ready(mut s.reader.messages[j])
             red_fold(mut s.reader.messages, j)
         }
+        rh_body(mut s, j)
     }
 }
 

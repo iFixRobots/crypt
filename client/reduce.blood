@@ -1139,16 +1139,7 @@ pub fn reduce(mut s: Shell, act: Act) -> ui.Cmd<Act> {
         .PickToggle | .PickRow { .. } | .PickDown | .PickUp | .PickAll => if !s.list.stale { triage_reduce(mut s, act) }
         .LabelMenu | .MoveMenu | .LabelSet { .. } | .LabelMove { .. } | .LabelCreate { .. } | .LabelOff | .PinToggle => triage_reduce(mut s, act)
         .LaterMenu | .LaterSet { .. } | .LaterList | .LaterActions { .. } | .LaterOpen { .. } | .LaterWake { .. } => later_reduce(mut s, act)
-        .MessageToggle { index } => {
-            if index < s.reader.messages.len() {
-                s.reader.messages[index].open = !s.reader.messages[index].open
-                if s.reader.messages[index].open {
-                    rich_ready(mut s.reader.messages[index])
-                    red_fold(mut s.reader.messages, index)
-                }
-                meet_want(mut s)
-            }
-        }
+        .MessageToggle { index } => rk_toggle_fold(mut s, index)
         .MessageFetch { index } => red_fetch(mut s, index)
         .Photos { step } => photo_step(mut s, step)
         .MessageMore { index } => red_show_more(mut s, index)

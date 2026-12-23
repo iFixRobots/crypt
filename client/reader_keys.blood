@@ -164,6 +164,7 @@ fn rk_unfold(mut s: Shell, index: u64) {
         s.reader.messages[index].open = true
         rich_ready(mut s.reader.messages[index])
         red_fold(mut s.reader.messages, index)
+        rh_body(mut s, index)
         meet_want(mut s)
     }
 }
@@ -183,14 +184,14 @@ fn rk_step(mut s: Shell, delta: i64) {
     s.reader.msg_reveal = true
 }
 
-fn rk_toggle_fold(mut s: Shell) {
-    let .Some(i) = rk_target(s) else { return }
-    s.reader.messages[i].open = !s.reader.messages[i].open
+fn rk_toggle_fold(mut s: Shell, i: u64) {
+    if i >= s.reader.messages.len() { return }
     if s.reader.messages[i].open {
-        rich_ready(mut s.reader.messages[i])
-        red_fold(mut s.reader.messages, i)
+        s.reader.messages[i].open = false
+        meet_want(mut s)
+    } else {
+        rk_unfold(mut s, i)
     }
-    meet_want(mut s)
 }
 
 fn rk_expand_all(mut s: Shell) {
@@ -209,6 +210,7 @@ fn rk_expand_all(mut s: Shell) {
         if s.reader.messages[j].open { rich_ready(mut s.reader.messages[j]) }
     }
     red_fold(mut s.reader.messages, keep)
+    for j in 0..n { rh_body(mut s, j) }
     meet_want(mut s)
 }
 
@@ -522,7 +524,7 @@ pub fn rk_reduce(mut s: Shell, act: RkAct) {
             rk_unfold(mut s, n - 1)
             s.reader.msg_reveal = true
         }
-        .ToggleFold => { if s.reader.open { rk_toggle_fold(mut s) } }
+        .ToggleFold => { if s.reader.open && rk_target(s) is .Some(i) { rk_toggle_fold(mut s, i) } }
         .ToggleAll => {
             if !s.reader.open || s.reader.messages.len() <= 1 { return }
             if rk_all_open(s) { rk_fold_all(mut s) } else { rk_expand_all(mut s) }
