@@ -578,9 +578,8 @@ pub fn extra_guide_mail(mut v: ui.slab.View<Act>, k: Look) {
 }
 
 pub fn extra_go_shortcuts(s: Shell, mut v: ui.slab.View<Act>, k: Look, show: bool) {
-    let _ = s
     if show {
-        guide_line(mut v, k, "Other", "G O")
+        if s.prefs.inbox_tabs { guide_line(mut v, k, "Other", "G O") }
         guide_line(mut v, k, "Reminders", "G H")
         guide_line(mut v, k, "Agenda", "G C")
         guide_line(mut v, k, "Files", "G F")
@@ -588,7 +587,7 @@ pub fn extra_go_shortcuts(s: Shell, mut v: ui.slab.View<Act>, k: Look, show: boo
         guide_line(mut v, k, "Labels", "G L")
         return
     }
-    v.key(.Char { ch: 'o' }, bare(), Act.Extra { act: .GoOther })
+    if s.prefs.inbox_tabs { v.key(.Char { ch: 'o' }, bare(), Act.Extra { act: .GoOther }) }
     v.key(.Char { ch: 'h' }, bare(), Act.Extra { act: .GoReminders })
     v.key(.Char { ch: 'c' }, bare(), Act.Extra { act: .GoAgenda })
     v.key(.Char { ch: 'f' }, bare(), Act.Extra { act: .GoFiles })
@@ -603,7 +602,7 @@ fn te_close_overlays(mut s: Shell) {
 }
 
 fn te_go_other(mut s: Shell) {
-    if s.draft.open { return }
+    if !s.prefs.inbox_tabs || s.draft.open { return }
     te_close_overlays(mut s)
     if scope_role(s) == "inbox" && !triage_searching(s) {
         let has_tab = false

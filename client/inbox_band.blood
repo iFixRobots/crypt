@@ -20,7 +20,8 @@ fn band_lead(s: Shell, k: Look, tabs: Vec<BandTab>, room: f32, mut v: ui.slab.Vi
     let count = s.list.unread
     for t in tabs { if t.on { count = t.unread; break } }
     let summary = band_count(count, room < 136.0)
-    let title = tabs.len() == 0 || spaces_scope(s.list.scope)
+    let unified = !s.prefs.inbox_tabs && tabs_inbox(s, s.list.scope) && !triage_searching(s)
+    let title = (tabs.len() == 0 && !unified) || spaces_scope(s.list.scope)
     let named = title && s.list.title != ""
     // A list brought to a date says so where its place is named (date_jump.blood).
     let place = date_jump_place(s, if named { s.list.title.clone() } else { summary.clone() }, named, room)

@@ -814,6 +814,7 @@ pub struct Prefs {
     /// Split view: the list beside the conversation (from 960 pt of window).
     split: bool = false
     split_width: u64 = SPLIT_LIST_W
+    inbox_tabs: bool = true
     /// The Feed tab folds each sender's conversations under one row (feed_groups.blood). Off
     /// until the person turns it on; only this choice is kept, never who was unfolded.
     group_feed: bool = false
@@ -1293,6 +1294,7 @@ pub enum Act {
     SetDark { on: bool }
     SetDensity { level: u8 }
     SetSplit { on: bool }
+    SetInboxTabs { on: bool }
     SetLayout { which: UiKind }
     Automatic { on: bool }
     /// The theme, the accent, and the way back to how the appearance came (appearance.blood
