@@ -197,7 +197,7 @@ fn pull_record_ok(mut sched: AutoSync, account: str, kind: str, skip_meta: bool,
     if has_more {
         sched.paces[idx].next_sync_ms = now_ms + AUTOSYNC_RESUME_MS
     } else if !sched.paces[idx].nudged {
-        sched.paces[idx].next_sync_ms = now_ms + autosync_interval_for(sched, kind, sched.paces[idx].idle_active)
+        sched.paces[idx].next_sync_ms = now_ms + autosync_interval_for(sched, kind, sched.paces[idx].idle_generation != 0)
     }
 }
 

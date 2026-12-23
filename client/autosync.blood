@@ -47,7 +47,7 @@ pub struct AccountPace {
     failures: u32 = 0
     send_failures: u32 = 0
     flush_failures: u32 = 0
-    idle_active: bool = false
+    idle_generation: u64 = 0
     nudged: bool = false
 }
 
@@ -149,7 +149,7 @@ fn pace_find(sched: AutoSync, account: str) -> Option<AccountPace> {
                 failures: p.failures,
                 send_failures: p.send_failures,
                 flush_failures: p.flush_failures,
-                idle_active: p.idle_active,
+                idle_generation: p.idle_generation,
                 nudged: p.nudged,
             })
         }
@@ -167,19 +167,20 @@ pub fn autosync_nudge(mut sched: AutoSync, account: str) {
     sched.paces[idx].failures = 0
 }
 
-/// Record whether `account` currently has a live IMAP IDLE watcher. Dropping from active to
-/// inactive pulls a 5-minute fallback deadline back inside the normal 60-second poll window.
-pub fn autosync_set_idle_active(mut sched: AutoSync, account: str, active: bool, now_ms: u64) {
+/// A new IDLE session only announces future changes. Catch up across the gap before
+/// switching to the longer fallback interval on the next successful pull.
+pub fn autosync_set_idle_active(mut sched: AutoSync, account: str, generation: u64, active: bool, now_ms: u64) {
     if account == "" { return }
     let idx = pace_index(mut sched, account)
-    let was = sched.paces[idx].idle_active
-    sched.paces[idx].idle_active = active
-    if was && !active && sched.paces[idx].failures == 0 {
+    if !active && sched.paces[idx].idle_generation != generation { return }
+    sched.paces[idx].idle_generation = if active { generation } else { 0 }
+    if sched.paces[idx].failures != 0 { return }
+    if !active {
         let cap = now_ms + sched.interval_ms
         if sched.paces[idx].next_sync_ms > cap { sched.paces[idx].next_sync_ms = cap }
-    } else if !was && active && sched.paces[idx].failures == 0 && !sched.paces[idx].nudged &&
-        sched.paces[idx].last_sync_ms != 0 {
-        sched.paces[idx].next_sync_ms = now_ms + AUTOSYNC_IDLE_FALLBACK_MS
+    } else if sched.paces[idx].last_sync_ms != 0 ||
+            (sched.paces[idx].imap_slot != 0 && sched.paces[idx].imap_use == .Read) {
+        autosync_nudge(mut sched, account)
     }
 }
 
