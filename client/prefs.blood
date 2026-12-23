@@ -100,9 +100,9 @@ fn prf_height(s: Shell, inner: f32) -> f32 {
     let code_row = PRF_NOTE_Y + prf_note_h(inner) + 6.0
     let codes = HEADING_H + code_row + (if s.dir.auto_signin is .Some(_) { code_row } else { 0.0 })
     let adding: f32 = if s.setup.offered { PRF_ACCOUNT_H } else { 0.0 }
-    // Split view's row and the sidebar's each carry a sentence; the other four are plain rows (including layout).
+    let feed: f32 = if s.prefs.inbox_tabs { PRF_ROW_H } else { 0.0 }
     keychain + automatic + network + codes + photo_settings_h(s, inner) + signatures + snippets_settings_h(s) + 2.0 * PRF_PAD + PRF_TITLE_H + 3.0 * HEADING_H + 4.0 * PRF_ROW_H
-        + 2.0 * (PRF_NOTE_Y + prf_note_h(inner) + 6.0)
+        + 2.0 * (PRF_NOTE_Y + prf_note_h(inner) + 6.0) + feed
         + accounts.to_f32() * PRF_ACCOUNT_H + adding + beacon_prefs_height(s, inner) + native_prefs_height(s, inner) + system_general_height(s) + appearance_prefs_height(s) + text_size_prefs_height(s)
         + keymap_prefs_height(s)
 }
@@ -143,8 +143,12 @@ fn prf_content(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
     }
     prf_switch(s, k, "split", "Split view", split_note,
         prf_note_h(inner), s.prefs.split, Act.SetSplit { on: !s.prefs.split }, mut v)
-    prf_switch(s, k, "group_feed", "Group Feed by sender", "", 0.0, s.prefs.group_feed,
-        Act.FeedGroups { act: FeedGroupsAct.Turn { on: !s.prefs.group_feed } }, mut v)
+    prf_switch(s, k, "inbox_tabs", "Split inbox into Important, Feed and Other", "", 0.0,
+        s.prefs.inbox_tabs, Act.SetInboxTabs { on: !s.prefs.inbox_tabs }, mut v)
+    if s.prefs.inbox_tabs {
+        prf_switch(s, k, "group_feed", "Group Feed by sender", "", 0.0, s.prefs.group_feed,
+            Act.FeedGroups { act: FeedGroupsAct.Turn { on: !s.prefs.group_feed } }, mut v)
+    }
     prf_switch(s, k, "sidebar", "Sidebar", sidebar_note,
         prf_note_h(inner), s.prefs.sidebar, Act.Nav { act: NavAct.Show { on: !s.prefs.sidebar } }, mut v)
     beacon_prefs(s, k, inner, mut v)

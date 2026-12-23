@@ -1357,6 +1357,19 @@ pub fn reduce(mut s: Shell, act: Act) -> ui.Cmd<Act> {
             s.prefs.split = on
             red_resize(mut s)
         }
+        .SetInboxTabs { on } => {
+            if s.prefs.inbox_tabs != on {
+                s.prefs.inbox_tabs = on
+                s.list.tab = ""
+                s.list.tabs.clear()
+                s.tab_desk.splits.clear()
+                s.tab_desk.cache.clear()
+                if tabs_inbox(s, s.list.scope) && !triage_searching(s) {
+                    if tabs_own(s) is .Some(_) { tabs_splits(mut s) }
+                    else { list_load(mut s) }
+                }
+            }
+        }
         .SetLayout { which } => {
             if s.prefs.layout != which {
                 s.prefs.layout = which
@@ -1474,7 +1487,7 @@ pub fn clock_tick(mut s: Shell, now_ms: u64) -> bool {
 
 pub fn prefs_encode(p: Prefs) -> str {
     let layout_id = p.layout.id()
-    "{\"dark\":${p.dark},\"density\":${p.density},\"split\":${p.split},\"split_width\":${p.split_width},\"group_feed\":${p.group_feed},\"code_done_on_copy\":${p.code_done_on_copy},\"layout\":\"${layout_id}\"${appearance_json(p)}${text_size_json(p)}${beacon_json(p)}${native_prefs_json(p)}${signature_json(p)}${snippets_json(p)}${spaces_json(p)}${tabs_pins_json(p)}${keymap_json(p)}${leftnav_json(p)}${place_json(p.session)}}"
+    "{\"dark\":${p.dark},\"density\":${p.density},\"split\":${p.split},\"split_width\":${p.split_width},\"inbox_tabs\":${p.inbox_tabs},\"group_feed\":${p.group_feed},\"code_done_on_copy\":${p.code_done_on_copy},\"layout\":\"${layout_id}\"${appearance_json(p)}${text_size_json(p)}${beacon_json(p)}${native_prefs_json(p)}${signature_json(p)}${snippets_json(p)}${spaces_json(p)}${tabs_pins_json(p)}${keymap_json(p)}${leftnav_json(p)}${place_json(p.session)}}"
 }
 
 pub fn prefs_decode(mut p: Prefs, json: str) {
@@ -1499,6 +1512,7 @@ pub fn prefs_decode(mut p: Prefs, json: str) {
         let n = std.num.parse_u64(value.text) ?? SPLIT_LIST_W
         p.split_width = std.num.max<u64>(LIST_MIN, std.num.min<u64>(n, LIST_MAX))
     }
+    if field(v, "inbox_tabs") is .Bool { value } { p.inbox_tabs = value }
     if field(v, "group_feed") is .Bool { value } { p.group_feed = value }
     if field(v, "code_done_on_copy") is .Bool { value } { p.code_done_on_copy = value }
     if field(v, "density") is .Number { value } {
