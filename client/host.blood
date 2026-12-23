@@ -140,10 +140,10 @@ priv fn reader_can_pass(kind: ReqKind, key: Key) -> bool {
     match kind {
         .Directory | .CheckMail | .Foreground { .. } | .Network { .. } | .InboxCheck { .. }
         | .FolderRead { .. } | .Pictures { .. } | .Quiet { ask: .Lists } | .Beacon { .. }
-        | .Find { ask: .Tabs } => true
-        .Hydrate { key: other, .. } => !other.same(key)
-        // Opening the previous conversation may have queued its automatic mark-read.
-        .Mail { key: other, verb: .Read { on: true }, ticket: 0 } => !other.same(key)
+        | .Find { .. } | .Search { .. } | .ServerQuery { .. } | .Meet { ask: .Facts { .. } } => true
+        .Hydrate { key: other, .. } | .Mail { key: other, .. } | .ReplyDone { key: other, .. }
+        | .LaterSnooze { key: other, .. } => !other.same(key)
+        .Bulk { keys, .. } => !key_in(keys, key)
         _ => false
     }
 }
@@ -157,8 +157,9 @@ priv fn pump_reader(mut p: Pump, mut s: Shell, ro_tx: std.sync.Sink<Work>) {
     for pick in 0..s.net.queue.len() {
         let r = s.net.queue[pick]
         if r.kind is .View { keep: true, .. } || reader_can_pass(r.kind, s.reader.key) { continue }
-        if !(r.kind is .Reader { .. }) { return }
+        let .Reader { key } = r.kind else { return }
         if r.epoch != s.reader.epoch { continue }
+        if !key.same(s.reader.key) { return }
         let json = wire_command(s, r)
         match ro_tx.try_send(Work.Command { json }) {
             .Ok(_) => {
