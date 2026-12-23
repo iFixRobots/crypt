@@ -162,7 +162,7 @@ pub fn active_pull_conflicts(active: ActivePull, parked: ParkedPulls, work: Work
     match work {
         .SignInImap { .. } | .SignInGoogle { .. } | .SignInMicrosoft { .. }
         | .MailboxChanges { .. } | .FolderRead { .. } | .Release { .. }
-        | .UploadDraft { .. } | .Import { .. } => true
+        | .UploadDraft { .. } | .Import { .. } | .DesktopCheck { .. } => true
         .Command { json } => json.contains("\"RemoveAccount\"") || json.contains("\"SignOut\"")
             || json.contains("\"CheckNow\"") || json.contains("\"Sync\"")
             || json.contains("\"NetworkChanged\"")

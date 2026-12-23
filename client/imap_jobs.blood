@@ -171,36 +171,45 @@ priv fn imap_apply_page(mut db: sqlite.Db, login: SignIn, checkpoint: str, move 
     !res.complete
 }
 
-fn imap_pending(sched: AutoSync) -> bool {
-    for p in sched.paces { if p.imap_slot != 0 { return true } }
+fn imap_pending(sched: AutoSync, account: str) -> bool {
+    for p in sched.paces {
+        if p.imap_slot != 0 && (account == "" || account == p.account) { return true }
+    }
     false
 }
 
-/// Account, capability and stream changes are serialized with provider work.
-/// Ordinary mailbox actions and Undo still go straight through to SQLite.
-priv fn imap_command_barrier(json: str) -> bool {
+/// Wait for the affected account only. An empty account means a global
+/// operation, such as a server search that can import hits from every inbox.
+priv fn imap_command_barrier(json: str) -> Option<str> {
     let scan = std.json.Cursor.new(json)
-    let .Some(f) = (scan.next_field() ?? .None) else { return false }
-    f.key_eq("Remove") || f.key_eq("RemoveAccount") || f.key_eq("SignOut") || f.key_eq("DisableGoogleWrites") ||
+    let .Some(f) = (scan.next_field() ?? .None) else { return .None }
+    if f.key_eq("SearchServer") || f.key_eq("RunSendCheck") { return .Some("") }
+    if !(f.key_eq("Remove") || f.key_eq("RemoveAccount") || f.key_eq("SignOut") || f.key_eq("DisableGoogleWrites") ||
         f.key_eq("RequestKeychainAccess") || f.key_eq("AdoptClientNow") || f.key_eq("SetMailboxRole") ||
-        f.key_eq("Sync") || f.key_eq("SyncPages") || f.key_eq("CheckNew") || f.key_eq("RetryUnreadable")
+        f.key_eq("ConfigureImapWrites") || f.key_eq("CleanDrafts") || f.key_eq("TestSmtp") ||
+        kc_command_is_read(json)) { return .None }
+    let c = post.as_variant(json_value(json)) ?? return .Some("")
+    if c.value is .Str { value } { return .Some(value.clone()) }
+    .Some(word(c.value, "account"))
 }
 
-fn imap_barrier(work: Work, scheduled_check: bool) -> bool {
+fn imap_barrier(work: Work, scheduled_check: bool) -> Option<str> {
     match work {
-        .SignInImap { .. } | .SignInGoogle { .. } | .SignInMicrosoft { .. } | .FolderRead { .. }
-        | .UploadDraft { .. } | .Release { .. } | .Import { .. } => true
-        .MailboxChanges { ask } => ask.choice != ChangeChoice.Review
-        .Command { json } => imap_command_barrier(json) || (!scheduled_check && json.contains("\"CheckNow\""))
-        .ServiceAsk { ask } => imap_command_barrier(ask.command) || ask.command.contains("\"CheckNow\"")
-        _ => false
+        .SignInImap { .. } | .SignInGoogle { .. } | .SignInMicrosoft { .. } | .Import { .. } => .Some("")
+        .FolderRead { account, .. } | .UploadDraft { account, .. } => .Some(account.clone())
+        .Release { pick } => .Some(pick.account.clone())
+        .MailboxChanges { ask } => if ask.choice == ChangeChoice.Review { .None } else { .Some(ask.account.clone()) }
+        .DesktopCheck { .. } => if scheduled_check { .None } else { .Some("") }
+        .Command { json } => imap_command_barrier(json)
+        .ServiceAsk { ask } => if ask.resume != 0 { .Some("") } else { imap_command_barrier(ask.command) }
+        _ => .None
     }
 }
 
-fn imap_drain(mut db: sqlite.Db, logins: Vec<SignIn>, mut sched: AutoSync, pool: ImapPool, wait: bool, closing: bool) -> bool
+fn imap_drain(mut db: sqlite.Db, logins: Vec<SignIn>, mut sched: AutoSync, pool: ImapPool, wait: Option<str>, closing: bool) -> bool
     needs { sqlite.SqliteSys, std.sys.Clock, std.sys.Time } fails { sqlite.SqliteError } {
     let changed = false
-    while imap_pending(sched) && (wait || pool.done.len() != 0) {
+    while pool.done.len() != 0 || (wait is .Some(target) && imap_pending(sched, target)) {
         let result = try { pool.done.recv()? } catch { std.sync.ChannelClosed {} => break }
         let now = wall_ms()
         let rev = post.revision(mut db)?

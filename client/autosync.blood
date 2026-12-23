@@ -439,25 +439,9 @@ priv fn has_due_outbox(mut db: sqlite.Db, account: str, now_ms: u64) -> bool
         LIMIT 1", [.Text(account.clone()), .UInt(now_ms)])?
 }
 
-/// IMAP spells Trash as a move to the account's Trash folder.
-priv fn is_mass_trash_held(mut db: sqlite.Db, account: str) -> bool
-    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    post.has_row(mut db, "SELECT 1 FROM intents i
-        WHERE i.account=?1 AND i.state='queued' AND (i.verb='trash' OR
-            (i.verb='move' AND EXISTS (SELECT 1 FROM places p
-                WHERE p.account=i.account AND p.key=i.dest AND p.role='trash')))
-        GROUP BY i.op HAVING count(*) > ?2 LIMIT 1",
-        [.Text(account.clone()), .UInt(AUTOSYNC_CHANGE_BATCH)])?
-}
-
 priv fn next_change_ms(mut db: sqlite.Db, account: str) -> u64
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    if is_mass_trash_held(mut db, account)? { return 0 }
-    let oldest = post.find_int(mut db, "SELECT i.created_ms FROM intents i
-        WHERE i.account=?1 AND i.state='queued' AND NOT EXISTS (
-            SELECT 1 FROM intents e WHERE e.rid=i.rid AND e.id<i.id
-                AND e.state IN ('queued','sending','uncertain'))
-        ORDER BY i.created_ms LIMIT 1", [.Text(account.clone())])? ?? return 0
+    let oldest = post.intents_ready_since(mut db, account)? ?? return 0
     if oldest < 0 { return 0 }
     oldest.to_u64() + AUTOSYNC_UNDO_GRACE_MS
 }
@@ -630,6 +614,8 @@ pub fn autosync_pick_pull(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
             if want_nudge && !is_nudged { continue }
             if !want_nudge && sync_due_at(sched, account) > now_ms { continue }
             if account_blocked_trouble(mut db, account)? { continue }
+            if logins[i].kind == "imap" && logins[i].write && post.transfer_rights(mut db, account)?.write &&
+                next_change_ms(mut db, account)? > now_ms { continue }
             let enabled = post.has_row(mut db, "SELECT 1 FROM remotes WHERE account=?1 AND enabled=1",
                 [.Text(account.clone())])?
             if !enabled {
@@ -702,6 +688,8 @@ pub fn autosync_next_wake(mut db: sqlite.Db, logins: Vec<SignIn>, sched: AutoSyn
     if path.path == "Offline" { return base_due }
     let at = base_due
     let limited = path.limited()
+    let can_pull = !limited && imap_free_slot(sched, true) != 0
+    let can_flush = imap_free_slot(sched, false) != 0
     for login in logins {
         let account = login.account.clone()
         if pace_find(sched, account) is .Some(p) && p.imap_slot != 0 { continue }
@@ -720,14 +708,16 @@ pub fn autosync_next_wake(mut db: sqlite.Db, logins: Vec<SignIn>, sched: AutoSyn
                 at = min_nonzero(at, target)
             }
         }
-        if login.write && rights.write {
+        let waiting_for_undo = false
+        if can_flush && login.write && rights.write {
             let ripe_at = next_change_ms(mut db, account)?
             if ripe_at != 0 {
+                waiting_for_undo = login.kind == "imap" && ripe_at > now
                 let target = if flush_wait > ripe_at { flush_wait } else { ripe_at }
                 at = min_nonzero(at, target)
             }
         }
-        if !limited {
+        if can_pull && !waiting_for_undo {
             let disabled = post.account_exists(mut db, account)? &&
                 !post.has_row(mut db, "SELECT 1 FROM remotes WHERE account=?1 AND enabled=1", [.Text(account.clone())])?
             if !disabled {
