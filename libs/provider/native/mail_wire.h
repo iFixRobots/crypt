@@ -52,7 +52,8 @@ static inline int mail_wire_public(const uint8_t *address, unsigned length) {
         {{127, 0, 0, 0}, 8},      // loopback
         {{169, 254, 0, 0}, 16},   // link-local
         {{172, 16, 0, 0}, 12},    // private
-        {{192, 0, 0, 0}, 16},     // IETF protocol assignments, TEST-NET-1, the rest of 192.0/16
+        {{192, 0, 0, 0}, 24},     // IETF protocol assignments
+        {{192, 0, 2, 0}, 24},     // TEST-NET-1
         {{192, 31, 196, 0}, 24},  // AS112
         {{192, 52, 193, 0}, 24},  // AMT
         {{192, 88, 99, 0}, 24},   // 6to4 relays
