@@ -91,9 +91,18 @@ fn record_change(mut db: sqlite.Db, op: post.Intent, answers: Vec<provider.Targe
 }
 
 fn finish_imap_group(mut db: sqlite.Db, ops: Vec<post.Intent>, outcome: post.IntentOutcome, mut result: Transfer)
-    needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
+    needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError } {
     for op in ops {
-        let _ = finish_change(mut db, op, outcome, post.Moved {}, mut result)?
+        try {
+            let _ = finish_change(mut db, op, outcome, post.Moved {}, mut result)?
+        } catch {
+            post.Fault { kind: .Stale, .. } => ()
+            post.Fault { .. } => { result.unresolved += 1 }
+            sqlite.SqliteError { kind, extended, offset, message } => {
+                if bridge_is_busy(kind) { result.unresolved += 1 }
+                else { fail sqlite.SqliteError { kind, extended, offset, message: message.clone() } }
+            }
+        }
     }
 }
 
@@ -128,10 +137,19 @@ fn imap_failure(err: provider.ProviderError) -> ImapAnswer {
 }
 
 fn settle_imap(mut db: sqlite.Db, ops: Vec<post.Intent>, reply: ImapAnswer, mut result: Transfer)
-    needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
+    needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError } {
     if reply.failed is .Some(outcome) { return finish_imap_group(mut db, ops, outcome, mut result)? }
     for i in 0..ops.len() {
-        let _ = record_change(mut db, ops[i], reply.answers, i, ops.len(), mut result)?
+        try {
+            let _ = record_change(mut db, ops[i], reply.answers, i, ops.len(), mut result)?
+        } catch {
+            post.Fault { kind: .Stale, .. } => ()
+            post.Fault { .. } => { result.unresolved += 1 }
+            sqlite.SqliteError { kind, extended, offset, message } => {
+                if bridge_is_busy(kind) { result.unresolved += 1 }
+                else { fail sqlite.SqliteError { kind, extended, offset, message: message.clone() } }
+            }
+        }
     }
 }
 

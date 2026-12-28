@@ -854,10 +854,7 @@ pub fn autosync_tick_interactive(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut
         if active_pull_account(parked.c) == account { active_pull_drop(mut parked.c) }
         if !imap_start(imap, mut sched, account, slot, .Write { login, ops: ops.clone() }) {
             let res = Transfer {}
-            try { finish_imap_group(mut db, ops, .NotSent, mut res)? } catch {
-                post.Fault { .. } => ()
-                _ => ?
-            }
+            finish_imap_group(mut db, ops, .NotSent, mut res)?
             record_flush_failure(mut sched, account, now_ms)
             break
         }

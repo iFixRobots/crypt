@@ -146,6 +146,7 @@ fn photo_step(mut s: Shell, step: PhotoStep) {
     match step {
         .Retry { epoch, message } => photo_retry(mut s, epoch, message)
         .SignIn { epoch, message, host, url } => {
+            if s.photos.auth_active { return }
             if photo_target(s, epoch, message) is .None { return }
             if s.dir.network == "Offline" || s.photos.route == "Offline" {
                 s.say("You’re offline.", .Quiet, "", .Nothing, 3000)

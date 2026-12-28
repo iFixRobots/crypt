@@ -27,7 +27,7 @@ fn photo_two_label_tld(second: str, first: str) -> bool {
         || pair == "co.kr" || pair == "co.za" || pair == "co.il"
 }
 
-/// Parent registrable domain for shared cookie scope (e.g. `beeperp2.wordpress.com` -> `wordpress.com`),
+/// Parent registrable domain for shared cookie scope (e.g. `blog.example.com` -> `example.com`),
 /// or `""` when `host` is already at the registrable root.
 pub fn photo_cookie_parent(raw_host: str) -> str {
     let h = std.text.ascii_lower_str(raw_host.trim().clone())
@@ -140,13 +140,14 @@ pub fn photo_auth_turn(mut s: Shell, host_handle: u64) needs { NativeDesktop } {
     }
     let url = s.photos.auth_url.clone()
     let host = s.photos.auth_host.clone()
-    if provider.picture_admit(url) is .None {
+    let .Some(at) = provider.picture_admit(url) else {
         s.photos.auth_active = false
         return
     }
-    let start_url = photo_signin_start_url(url, host)
-    let parent = photo_cookie_parent(host)
-    let opened = NativeDesktop.web_auth_open(host_handle, WEBAUTH_EVENT.to_u64(), start_url, url, parent)
+    let canonical = "https://${at.host}${at.target}"
+    let start_url = photo_signin_start_url(canonical, at.host)
+    let parent = photo_cookie_parent(at.host)
+    let opened = NativeDesktop.web_auth_open(host_handle, WEBAUTH_EVENT.to_u64(), start_url, canonical, parent)
     if opened == 0 {
         s.photos.auth_active = false
         s.say("Could not open sign-in window.", .Warn, "", .Nothing, 4000)

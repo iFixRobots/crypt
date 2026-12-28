@@ -464,19 +464,28 @@ fn imap_barrier(work: Work, scheduled_check: bool) -> Option<str> {
 
 fn imap_drain(mut db: sqlite.Db, logins: Vec<SignIn>, mut sched: AutoSync, pool: ImapPool, wait: Option<str>, closing: bool) -> bool
     needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError } {
+    if closing {
+        for i in 0..sched.paces.len() {
+            let slot = sched.paces[i].imap_slot
+            if slot != 0 && !sched.paces[i].imap_paused {
+                sched.paces[i].imap_paused = imap_send(pool, slot, .Release)
+            }
+        }
+    }
     let changed = false
     while pool.done.len() != 0 || (wait is .Some(target) && imap_pending(sched, target)) {
+        let rev = if closing { 0u64 } else { post.revision(mut db)? }
         let result = try { pool.done.recv()? } catch { std.sync.ChannelClosed {} => break }
         let now = wall_ms()
-        let rev = post.revision(mut db)?
         match move result {
             .Prepared { account, ready, refused_login } => {
                 let idx = pace_index(mut sched, account)
+                let slot = sched.paces[idx].imap_slot
+                sched.paces[idx].imap_slot = 0
                 if ready && !closing && !sched.paces[idx].imap_paused {
-                    sched.paces[idx].standby_slot = sched.paces[idx].imap_slot
+                    sched.paces[idx].standby_slot = slot
                     sched.paces[idx].standby_until = now + IMAP_STANDBY_MS
                 }
-                sched.paces[idx].imap_slot = 0
                 if refused_login && !closing {
                     post.sign_in_refused(mut db, account, now)?
                     changed = true
@@ -484,17 +493,17 @@ fn imap_drain(mut db: sqlite.Db, logins: Vec<SignIn>, mut sched: AutoSync, pool:
             }
             .Applied { account, ops, answer, ready } => {
                 let idx = pace_index(mut sched, account)
+                let slot = sched.paces[idx].imap_slot
+                sched.paces[idx].imap_slot = 0
                 if ready && !closing && !sched.paces[idx].imap_paused {
-                    sched.paces[idx].standby_slot = sched.paces[idx].imap_slot
+                    sched.paces[idx].standby_slot = slot
                     sched.paces[idx].standby_until = now + IMAP_STANDBY_MS
                 }
-                sched.paces[idx].imap_slot = 0
                 let res = Transfer {}
-                try {
+                if closing {
+                    let _ = try { settle_imap(mut db, ops, answer, mut res)?; () } catch { _ => () }
+                } else {
                     settle_imap(mut db, ops, answer, mut res)?
-                } catch {
-                    post.Fault { .. } => res.unresolved += 1
-                    _ => ?
                 }
                 if answer.refused_login && !closing { post.sign_in_refused(mut db, account, now)? }
                 if res.unresolved == 0 || (sched.paces[idx].imap_paused && answer.failed is .Some(.NotSent)) {
@@ -518,7 +527,12 @@ fn imap_drain(mut db: sqlite.Db, logins: Vec<SignIn>, mut sched: AutoSync, pool:
                 let idx = pace_index(mut sched, account)
                 if checking { sched.paces[idx].imap_use = .Filed }
                 else { sched.paces[idx].imap_slot = 0 }
-                if closing { continue }
+                if closing {
+                    if checking && sched.paces[idx].imap_slot != 0 && !sched.paces[idx].imap_paused {
+                        sched.paces[idx].imap_paused = imap_send(pool, sched.paces[idx].imap_slot, .Release)
+                    }
+                    continue
+                }
                 if sched.paces[idx].imap_paused {
                     pull_record_paused(mut sched, account, now)
                     continue
@@ -553,7 +567,7 @@ fn imap_drain(mut db: sqlite.Db, logins: Vec<SignIn>, mut sched: AutoSync, pool:
                 }
             }
         }
-        if post.revision(mut db)? != rev { changed = true }
+        if !closing && post.revision(mut db)? != rev { changed = true }
     }
     changed
 }

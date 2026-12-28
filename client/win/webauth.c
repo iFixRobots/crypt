@@ -1,8 +1,9 @@
 // Native Windows Edge WebView2 sign-in window for authenticated private remote images
 // (e.g. private WordPress.com P2 attachments returning HTTP 401/403).
 // Uses Crypt's own isolated WebView2 userDataFolder (%LOCALAPPDATA%\ly.anoma.inbox\webview2),
-// never reads Edge/Chrome profiles, auto-completes on HTTP 200 image/* from the target site,
-// and wipes the handoff buffer immediately on take.
+// never reads Edge/Chrome profiles, reference-counts WaSession across all async COM handlers,
+// auto-completes ONLY on HTTP 200 image/* matching the target image URL, and wipes the handoff
+// buffer immediately on take.
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -93,10 +94,27 @@ static void wa_extract_host_from_https(LPCWSTR url, WCHAR *out, size_t cap) {
     LPCWSTR p = url + 8;
     size_t j = 0;
     while (*p && *p != L'/' && *p != L'?' && *p != L'#' && *p != L':') {
-        if (j + 1 >= cap) { out[0] = 0; return; }
+        if (*p == L'@' || j + 1 >= cap) { out[0] = 0; return; }
         WCHAR c = *p++;
         if (c >= L'A' && c <= L'Z') c = (WCHAR)(c - L'A' + L'a');
         out[j++] = c;
+    }
+    out[j] = 0;
+}
+
+static void wa_extract_path_from_https(LPCWSTR url, WCHAR *out, size_t cap) {
+    out[0] = 0;
+    if (!url || _wcsnicmp(url, L"https://", 8) != 0) return;
+    LPCWSTR p = url + 8;
+    while (*p && *p != L'/' && *p != L'?' && *p != L'#') p++;
+    if (*p != L'/') {
+        if (cap >= 2) { out[0] = L'/'; out[1] = 0; }
+        return;
+    }
+    size_t j = 0;
+    while (*p && *p != L'?' && *p != L'#') {
+        if (j + 1 >= cap) break;
+        out[j++] = *p++;
     }
     out[j] = 0;
 }
@@ -131,6 +149,43 @@ static void wa_append_pair(char *buf, size_t cap, size_t *len, const char *name,
 
 typedef struct WaSession WaSession;
 
+struct WaSession {
+    LONG ref;
+    uint64_t host;
+    uint64_t event_kind;
+    HWND hwnd;
+    HWND lbl;
+    HWND btn_cancel;
+    HWND btn_done;
+    WCHAR *start_url;
+    WCHAR *target_url;
+    WCHAR target_host[260];
+    WCHAR target_path[1024];
+    WCHAR parent_domain[260];
+    ICoreWebView2Controller *controller;
+    ICoreWebView2 *webview;
+    ICoreWebView2_2 *webview2;
+    int com_init;
+    int finished;
+    int capturing;
+};
+
+static WaSession *g_active = NULL;
+static int g_class_registered = 0;
+
+static void wa_session_addref(WaSession *s) {
+    if (s) InterlockedIncrement(&s->ref);
+}
+
+static void wa_session_release(WaSession *s) {
+    if (!s) return;
+    if (InterlockedDecrement(&s->ref) == 0) {
+        free(s->start_url);
+        free(s->target_url);
+        free(s);
+    }
+}
+
 typedef struct {
     const ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandlerVtbl *lpVtbl;
     LONG ref;
@@ -161,29 +216,9 @@ typedef struct {
     WaSession *s;
 } WaCookieHandler;
 
-struct WaSession {
-    uint64_t host;
-    uint64_t event_kind;
-    HWND hwnd;
-    HWND lbl;
-    HWND btn_cancel;
-    HWND btn_done;
-    WCHAR *start_url;
-    WCHAR *target_url;
-    WCHAR target_host[260];
-    WCHAR parent_domain[260];
-    ICoreWebView2Controller *controller;
-    ICoreWebView2 *webview;
-    ICoreWebView2_2 *webview2;
-    int finished;
-    int capturing;
-};
-
-static WaSession *g_active = NULL;
-static int g_class_registered = 0;
-
 static void wa_finish(WaSession *s, int ok) {
     if (!s || s->finished) return;
+    wa_session_addref(s);
     s->finished = 1;
     if (s->webview2) { ICoreWebView2_2_Release(s->webview2); s->webview2 = NULL; }
     if (s->webview) { ICoreWebView2_Release(s->webview); s->webview = NULL; }
@@ -194,16 +229,23 @@ static void wa_finish(WaSession *s, int ok) {
     }
     HWND w = s->hwnd;
     s->hwnd = NULL;
-    if (g_active == s) g_active = NULL;
+    int had_active = 0;
+    if (g_active == s) {
+        g_active = NULL;
+        had_active = 1;
+    }
     if (w && IsWindow(w)) {
         SetWindowLongPtrW(w, GWLP_USERDATA, 0);
         DestroyWindow(w);
     }
     uint64_t h = s->host;
     uint64_t ev = s->event_kind;
-    free(s->start_url);
-    free(s->target_url);
-    free(s);
+    if (s->com_init) {
+        s->com_init = 0;
+        CoUninitialize();
+    }
+    if (had_active) wa_session_release(s);
+    wa_session_release(s);
     if (h != 0) {
         (void)blood_ui_post_event(h, ev, 0, ok ? 1 : 0, 0);
     }
@@ -227,7 +269,10 @@ static ULONG STDMETHODCALLTYPE wa_ck_addref(ICoreWebView2GetCookiesCompletedHand
 }
 static ULONG STDMETHODCALLTYPE wa_ck_release(ICoreWebView2GetCookiesCompletedHandler *This) {
     ULONG r = (ULONG)InterlockedDecrement(&((WaCookieHandler *)This)->ref);
-    if (r == 0) free(This);
+    if (r == 0) {
+        wa_session_release(((WaCookieHandler *)This)->s);
+        free(This);
+    }
     return r;
 }
 static HRESULT STDMETHODCALLTYPE wa_ck_invoke(ICoreWebView2GetCookiesCompletedHandler *This, HRESULT hr, ICoreWebView2CookieList *list) {
@@ -322,6 +367,7 @@ static void wa_capture_cookies(WaSession *s) {
     h->lpVtbl = &g_ck_vtbl;
     h->ref = 1;
     h->s = s;
+    wa_session_addref(s);
     HRESULT hr = ICoreWebView2CookieManager_GetCookies(mgr, s->target_url, (ICoreWebView2GetCookiesCompletedHandler *)h);
     ICoreWebView2CookieManager_Release(mgr);
     wa_ck_release((ICoreWebView2GetCookiesCompletedHandler *)h);
@@ -344,7 +390,10 @@ static ULONG STDMETHODCALLTYPE wa_nav_addref(ICoreWebView2NavigationStartingEven
 }
 static ULONG STDMETHODCALLTYPE wa_nav_release(ICoreWebView2NavigationStartingEventHandler *This) {
     ULONG r = (ULONG)InterlockedDecrement(&((WaNavHandler *)This)->ref);
-    if (r == 0) free(This);
+    if (r == 0) {
+        wa_session_release(((WaNavHandler *)This)->s);
+        free(This);
+    }
     return r;
 }
 static HRESULT STDMETHODCALLTYPE wa_nav_invoke(ICoreWebView2NavigationStartingEventHandler *This, ICoreWebView2 *sender, ICoreWebView2NavigationStartingEventArgs *args) {
@@ -363,7 +412,7 @@ static const ICoreWebView2NavigationStartingEventHandlerVtbl g_nav_vtbl = {
     wa_nav_qi, wa_nav_addref, wa_nav_release, wa_nav_invoke
 };
 
-// --- WebResourceResponseReceived handler (auto-complete on 200 image/* from target site) ---
+// --- WebResourceResponseReceived handler (auto-complete ONLY on 200 image/* matching the target image) ---
 static HRESULT STDMETHODCALLTYPE wa_resp_qi(ICoreWebView2WebResourceResponseReceivedEventHandler *This, REFIID riid, void **ppv) {
     if (!ppv) return E_POINTER;
     if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_ICoreWebView2WebResourceResponseReceivedEventHandler)) {
@@ -379,7 +428,10 @@ static ULONG STDMETHODCALLTYPE wa_resp_addref(ICoreWebView2WebResourceResponseRe
 }
 static ULONG STDMETHODCALLTYPE wa_resp_release(ICoreWebView2WebResourceResponseReceivedEventHandler *This) {
     ULONG r = (ULONG)InterlockedDecrement(&((WaRespHandler *)This)->ref);
-    if (r == 0) free(This);
+    if (r == 0) {
+        wa_session_release(((WaRespHandler *)This)->s);
+        free(This);
+    }
     return r;
 }
 static HRESULT STDMETHODCALLTYPE wa_resp_invoke(ICoreWebView2WebResourceResponseReceivedEventHandler *This, ICoreWebView2 *sender, ICoreWebView2WebResourceResponseReceivedEventArgs *args) {
@@ -394,12 +446,16 @@ static HRESULT STDMETHODCALLTYPE wa_resp_invoke(ICoreWebView2WebResourceResponse
         if (SUCCEEDED(ICoreWebView2WebResourceResponseView_get_StatusCode(resp, &code)) && code == 200) {
             LPWSTR uri = NULL;
             if (SUCCEEDED(ICoreWebView2WebResourceRequest_get_Uri(req, &uri)) && uri) {
-                WCHAR rhost[260];
-                wa_extract_host_from_https(uri, rhost, 260);
-                int same_site = (rhost[0] != 0) &&
-                    (_wcsicmp(rhost, s->target_host) == 0 ||
-                     (s->parent_domain[0] != 0 && wa_host_matches_domain_w(rhost, s->parent_domain)));
-                if (same_site) {
+                int matches_target = (_wcsicmp(uri, s->target_url) == 0);
+                if (!matches_target && s->target_path[0] != 0) {
+                    WCHAR rhost[260], rpath[1024];
+                    wa_extract_host_from_https(uri, rhost, 260);
+                    wa_extract_path_from_https(uri, rpath, 1024);
+                    if (_wcsicmp(rhost, s->target_host) == 0 && wcscmp(rpath, s->target_path) == 0) {
+                        matches_target = 1;
+                    }
+                }
+                if (matches_target) {
                     ICoreWebView2HttpResponseHeaders *hdrs = NULL;
                     if (SUCCEEDED(ICoreWebView2WebResourceResponseView_get_Headers(resp, &hdrs)) && hdrs) {
                         LPWSTR ct = NULL;
@@ -440,7 +496,10 @@ static ULONG STDMETHODCALLTYPE wa_ctrl_addref(ICoreWebView2CreateCoreWebView2Con
 }
 static ULONG STDMETHODCALLTYPE wa_ctrl_release(ICoreWebView2CreateCoreWebView2ControllerCompletedHandler *This) {
     ULONG r = (ULONG)InterlockedDecrement(&((WaCtrlHandler *)This)->ref);
-    if (r == 0) free(This);
+    if (r == 0) {
+        wa_session_release(((WaCtrlHandler *)This)->s);
+        free(This);
+    }
     return r;
 }
 static HRESULT STDMETHODCALLTYPE wa_ctrl_invoke(ICoreWebView2CreateCoreWebView2ControllerCompletedHandler *This, HRESULT hr, ICoreWebView2Controller *ctrl) {
@@ -474,6 +533,7 @@ static HRESULT STDMETHODCALLTYPE wa_ctrl_invoke(ICoreWebView2CreateCoreWebView2C
         nh->lpVtbl = &g_nav_vtbl;
         nh->ref = 1;
         nh->s = s;
+        wa_session_addref(s);
         ICoreWebView2_add_NavigationStarting(s->webview, (ICoreWebView2NavigationStartingEventHandler *)nh, &tok);
         wa_nav_release((ICoreWebView2NavigationStartingEventHandler *)nh);
     }
@@ -483,6 +543,7 @@ static HRESULT STDMETHODCALLTYPE wa_ctrl_invoke(ICoreWebView2CreateCoreWebView2C
             rh->lpVtbl = &g_resp_vtbl;
             rh->ref = 1;
             rh->s = s;
+            wa_session_addref(s);
             ICoreWebView2_2_add_WebResourceResponseReceived(s->webview2, (ICoreWebView2WebResourceResponseReceivedEventHandler *)rh, &tok);
             wa_resp_release((ICoreWebView2WebResourceResponseReceivedEventHandler *)rh);
         }
@@ -510,7 +571,10 @@ static ULONG STDMETHODCALLTYPE wa_env_addref(ICoreWebView2CreateCoreWebView2Envi
 }
 static ULONG STDMETHODCALLTYPE wa_env_release(ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *This) {
     ULONG r = (ULONG)InterlockedDecrement(&((WaEnvHandler *)This)->ref);
-    if (r == 0) free(This);
+    if (r == 0) {
+        wa_session_release(((WaEnvHandler *)This)->s);
+        free(This);
+    }
     return r;
 }
 static HRESULT STDMETHODCALLTYPE wa_env_invoke(ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *This, HRESULT hr, ICoreWebView2Environment *env) {
@@ -528,6 +592,7 @@ static HRESULT STDMETHODCALLTYPE wa_env_invoke(ICoreWebView2CreateCoreWebView2En
     ch->lpVtbl = &g_ctrl_vtbl;
     ch->ref = 1;
     ch->s = s;
+    wa_session_addref(s);
     HRESULT chr = ICoreWebView2Environment_CreateCoreWebView2Controller(env, s->hwnd, (ICoreWebView2CreateCoreWebView2ControllerCompletedHandler *)ch);
     wa_ctrl_release((ICoreWebView2CreateCoreWebView2ControllerCompletedHandler *)ch);
     if (FAILED(chr)) wa_finish(s, 0);
@@ -599,8 +664,6 @@ uint64_t blood_crypt_web_auth_open(uint64_t host, uint64_t event,
         return 1;
     }
 
-    (void)CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
-
     HINSTANCE hinst = GetModuleHandleW(NULL);
     if (!g_class_registered) {
         WNDCLASSW wc;
@@ -616,17 +679,17 @@ uint64_t blood_crypt_web_auth_open(uint64_t host, uint64_t event,
 
     WaSession *s = (WaSession *)calloc(1, sizeof(WaSession));
     if (!s) return 0;
+    s->ref = 1;
     s->host = host;
     s->event_kind = event;
     s->start_url = wa_utf8_to_wide(start_url, start_len);
     s->target_url = wa_utf8_to_wide(target_url, target_len);
     if (!s->start_url || !s->target_url) {
-        free(s->start_url);
-        free(s->target_url);
-        free(s);
+        wa_session_release(s);
         return 0;
     }
     wa_extract_host_from_https(s->target_url, s->target_host, 260);
+    wa_extract_path_from_https(s->target_url, s->target_path, 1024);
     if (domain && domain_len > 0 && domain_len <= 253) {
         WCHAR *pd = wa_utf8_to_wide(domain, domain_len);
         if (pd) {
@@ -634,6 +697,9 @@ uint64_t blood_crypt_web_auth_open(uint64_t host, uint64_t event,
             free(pd);
         }
     }
+
+    HRESULT com_hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    if (com_hr == S_OK || com_hr == S_FALSE) s->com_init = 1;
 
     WCHAR title[320];
     _snwprintf_s(title, 320, _TRUNCATE, L"Sign in to %s", s->target_host);
@@ -644,9 +710,8 @@ uint64_t blood_crypt_web_auth_open(uint64_t host, uint64_t event,
         NULL, NULL, hinst, NULL
     );
     if (!hwnd) {
-        free(s->start_url);
-        free(s->target_url);
-        free(s);
+        if (s->com_init) { s->com_init = 0; CoUninitialize(); }
+        wa_session_release(s);
         return 0;
     }
     s->hwnd = hwnd;
@@ -690,6 +755,7 @@ uint64_t blood_crypt_web_auth_open(uint64_t host, uint64_t event,
     eh->lpVtbl = &g_env_vtbl;
     eh->ref = 1;
     eh->s = s;
+    wa_session_addref(s);
     HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(NULL, udf[0] ? udf : NULL, NULL,
         (ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *)eh);
     wa_env_release((ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *)eh);

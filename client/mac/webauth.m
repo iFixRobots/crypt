@@ -212,15 +212,18 @@ static BloodCryptWebAuthController *g_active_webauth = nil;
 
 - (void)finishWithSuccess:(BOOL)ok {
     if (self.finished) return;
-    self.finished = YES;
-    [self closePopups];
-    self.webView.navigationDelegate = nil;
-    self.webView.UIDelegate = nil;
-    self.window.delegate = nil;
-    [self.window orderOut:nil];
-    if (g_active_webauth == self) g_active_webauth = nil;
-    if (self.host != 0) {
-        (void)blood_ui_post_event(self.host, self.eventKind, 0, ok ? 1 : 0, 0);
+    __strong BloodCryptWebAuthController *keep = self;
+    uint64_t host = keep.host;
+    uint64_t eventKind = keep.eventKind;
+    keep.finished = YES;
+    [keep closePopups];
+    keep.webView.navigationDelegate = nil;
+    keep.webView.UIDelegate = nil;
+    keep.window.delegate = nil;
+    [keep.window orderOut:nil];
+    if (g_active_webauth == keep) g_active_webauth = nil;
+    if (host != 0) {
+        (void)blood_ui_post_event(host, eventKind, 0, ok ? 1 : 0, 0);
     }
 }
 

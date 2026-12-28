@@ -92,6 +92,32 @@ try {
     }
     Ensure-HttpReaderPatch $pkgRoot
 
+    # Provision pinned Microsoft.Web.WebView2 SDK (header + static loader lib) into .toolchain.
+    $wv2Ver = '1.0.2903.40'
+    $wv2Sha = 'ef128016dd1e51c59178c827ed5b8aa3322c57afa8675d930f8109505542ad74'
+    $wv2Dir = Join-Path $root ".toolchain\webview2-$wv2Ver"
+    $wv2Inc = Join-Path $wv2Dir 'build\native\include'
+    $wv2LibDir = Join-Path $wv2Dir 'build\native\x64'
+    if (-not (Test-Path -LiteralPath (Join-Path $wv2Inc 'WebView2.h') -PathType Leaf) -or
+        -not (Test-Path -LiteralPath (Join-Path $wv2LibDir 'WebView2LoaderStatic.lib') -PathType Leaf)) {
+        New-Item -ItemType Directory -Force -Path (Join-Path $root '.toolchain') | Out-Null
+        $wv2Zip = Join-Path $root ".blood\Microsoft.Web.WebView2.$wv2Ver.zip"
+        & curl.exe --proto '=https' -fsSL --retry 3 --retry-delay 5 --connect-timeout 15 --max-time 180 `
+            -o $wv2Zip "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/$wv2Ver"
+        if ($LASTEXITCODE -ne 0) { throw "curl failed downloading WebView2 SDK ($LASTEXITCODE)" }
+        $gotWv2Sha = (Get-FileHash -LiteralPath $wv2Zip -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($gotWv2Sha -ne $wv2Sha) { Remove-Item -LiteralPath $wv2Zip -Force -ErrorAction SilentlyContinue; throw "WebView2 SDK SHA-256 mismatch: $gotWv2Sha" }
+        $wv2Stage = Join-Path $root ('.blood\wv2-' + [Guid]::NewGuid().ToString('N'))
+        try {
+            Expand-Archive -LiteralPath $wv2Zip -DestinationPath $wv2Stage -Force
+            Copy-Staged $wv2Stage $wv2Dir
+        } finally {
+            Remove-Item -LiteralPath $wv2Zip, $wv2Stage -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    $env:INCLUDE = if ($env:INCLUDE) { "$wv2Inc;$($env:INCLUDE)" } else { $wv2Inc }
+    $env:LIB = if ($env:LIB) { "$wv2LibDir;$($env:LIB)" } else { $wv2LibDir }
+
     $db = if ($env:BLOOD_DB) { $env:BLOOD_DB } else { Join-Path $root '.blood\store' }
     $global:LASTEXITCODE = 0
     & $blood --db $db --all-errors build crypt.main -o 'out\blood-crypt.exe' @args

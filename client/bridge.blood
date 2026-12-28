@@ -389,10 +389,13 @@ fn DesktopWake.event(d: DesktopWake) -> MailEvent { .WakeAt { at: d.at, incoming
 
 fn desktop_wake(mut db: sqlite.Db, logins: Vec<SignIn>, sched: AutoSync, mut age: InboxAge, offline: bool) -> DesktopWake
     needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError } {
-    DesktopWake {
-        at: sign_in_wake(logins, next_mail(mut db, mut age)?, offline),
-        incoming: autosync_next_wake(mut db, logins, sched, 0)?
-    }
+    let base_at = sign_in_wake(logins, next_mail(mut db, mut age)?, offline)
+    let incoming = autosync_next_wake(mut db, logins, sched, 0)?
+    // When automatic sync is off, host ignores `incoming`, so fold one-shot initial pull retry into `at`.
+    let at = if !sched.enabled && sched.pending_wake != 0 && !offline {
+        min_nonzero(base_at, incoming)
+    } else { base_at }
+    DesktopWake { at, incoming }
 }
 
 fn connected_or_local(mut db: sqlite.Db, mut logins: Vec<SignIn>, sched: AutoSync, profile_dir: str, online: bool, json: str) -> str
@@ -613,14 +616,23 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
             if p_path.offline() || p_path.limited() {
                 pending_folders.clear()
             } else {
-                let next_f = pending_folders.remove(0) ?? PendingFolder { account: "", folder: "" }
-                if next_f.account != "" && next_f.folder != "" {
-                    let res = open_folder_read(mut db, logins, next_f.account, next_f.folder, next_f.retries, mut folder_pull, mut pending_folders)
-                    if res == "{\"ok\":\"Configured\"}" {
-                        svc_rev = try { post.revision(mut db)? } catch { err => if bridge_is_busy(err.kind) { svc_rev } else { fail err } }
-                        if host != 0 && !emit_mail(tx, host, .Notice { frame: "{\"type\":\"refresh_required\"}" }) { break }
+                let pick: Option<u64> = .None
+                for fi in 0..pending_folders.len() {
+                    if !imap_pending(sched, pending_folders[fi].account) {
+                        pick = .Some(fi)
+                        break
                     }
-                    continue
+                }
+                if pick is .Some(fi) {
+                    let next_f = pending_folders.remove(fi) ?? PendingFolder { account: "", folder: "" }
+                    if next_f.account != "" && next_f.folder != "" {
+                        let res = open_folder_read(mut db, logins, next_f.account, next_f.folder, next_f.retries, mut folder_pull, mut pending_folders)
+                        if res == "{\"ok\":\"Configured\"}" {
+                            svc_rev = try { post.revision(mut db)? } catch { err => if bridge_is_busy(err.kind) { svc_rev } else { fail err } }
+                            if host != 0 && !emit_mail(tx, host, .Notice { frame: "{\"type\":\"refresh_required\"}" }) { break }
+                        }
+                        continue
+                    }
                 }
             }
         }
@@ -633,6 +645,7 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
             scheduled_check = automatic && logins.len() != 0 && !path_now.offline() && !path_now.limited()
         }
         let _ = idle_drain(idle_ev, mut idle_state, mut sched, wall_ms())
+        let barrier_busy = false
         if imap.enabled && (imap_in_use(sched) || idle_state.arrivals.len() != 0) {
             let wait = imap_barrier(work, scheduled_check)
             if wait is .Some(_) {
@@ -640,8 +653,25 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                     err => if !bridge_is_busy(err.kind) { fail err }
                 }
             }
-            let changed = try { imap_drain(mut db, logins, mut sched, imap, wait, false)? } catch {
-                err => if bridge_is_busy(err.kind) { false } else { fail err }
+            let changed = false
+            let tries: u64 = 0
+            loop {
+                let drained = try {
+                    if imap_drain(mut db, logins, mut sched, imap, wait, false)? { changed = true }
+                    true
+                } catch {
+                    err => {
+                        if !bridge_is_busy(err.kind) { fail err }
+                        false
+                    }
+                }
+                if drained || !(wait is .Some(target) && imap_pending(sched, target)) { break }
+                if tries >= SETTLE_BUSY_RETRIES {
+                    barrier_busy = true
+                    break
+                }
+                tries += 1
+                settle_busy_pause(tries)
             }
             let current = post.path_state(db)
             try { imap_release_unused(mut db, mut sched, imap, wait, current)? } catch {
@@ -655,6 +685,24 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                 if !emit_mail(tx, host, .Notice { frame: "{\"type\":\"refresh_required\"}" }) { break }
                 if images { photo_arrivals(mut db, mut seen, tx, host) }
             }
+        }
+        if barrier_busy {
+            match move work {
+                .ServiceAsk { .. } => {
+                    if svc_open && svc_replies.send(depot.Reply { result: "{\"err\":\"Busy\"}" }) is .Err(_) { svc_open = false }
+                }
+                .InitialPull { account } => {
+                    if !sched.enabled && !demo && !setup && host != 0 { bridge_queue_initial_pull(mut pending_initial, account) }
+                }
+                .Reconnect | .ImapReady | .PauseIncoming | .SetAutoSync { .. } | .GoogleDecision { .. } | .MicrosoftDecision { .. } => ()
+                .CheckIncoming => {
+                    if !emit_mail(tx, host, .Checked { result: "{\"ok\":\"Idle\",\"next\":${wall_ms() + BRIDGE_BUSY_BACKOFF_MS}}" }) { break }
+                }
+                _ => {
+                    if !emit_mail(tx, host, .Answer { result: "{\"err\":\"Busy\"}" }) { break }
+                }
+            }
+            continue
         }
         if !scheduled_check && active_pull_conflicts(active, parked, work) {
             let pa = active_pull_account(active)
@@ -700,11 +748,19 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
             .DesktopCheck { .. } => {
                 autosync_reset_backoff(mut sched, "")
                 if scheduled_check && logins.len() != 0 {
+                    let hit_busy = false
                     for login in logins {
-                        post.sign_in_again(mut db, login.account)?
+                        let ok = try {
+                            post.sign_in_again(mut db, login.account)?
+                            true
+                        } catch {
+                            err => if bridge_is_busy(err.kind) { false } else { fail err }
+                        }
+                        if !ok { hit_busy = true; break }
+                        autosync_allow_reset(mut sched, login.account)
                         autosync_nudge(mut sched, login.account)
                     }
-                    "{\"ok\":\"Configured\"}"
+                    if hit_busy { "{\"err\":\"Busy\"}" } else { "{\"ok\":\"Configured\"}" }
                 } else {
                     connected_or_local(mut db, mut logins, sched, profile_dir, online_now, "{\"CheckNow\":null}")?
                 }
