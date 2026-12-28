@@ -129,13 +129,23 @@ export function formatFault(fault: unknown): string {
         return "This mailbox is read-only."
       case "RateLimited":
         return "Too many requests — try again shortly."
+      case "Storage":
+        return "Mail couldn't be saved on this device."
+      case "signInNeeded":
+        return "This account needs to be signed in again."
+      case "secureConnectionFailed":
+        return "The server's certificate isn't trusted."
+      case "limitedNetwork":
+        return "Older mail is paused on this network."
+      case "providerLimit":
+        return "The mail server's limit was reached."
       default:
         return fault
     }
   }
   if (typeof fault === "object") {
     const obj = fault as Record<string, unknown>
-    if (typeof obj.reason === "string" && obj.reason) return obj.reason
+    if (typeof obj.reason === "string" && obj.reason) return formatFault(obj.reason)
     if (typeof obj.message === "string" && obj.message) return obj.message
     if (typeof obj.kind === "string") return formatFault(obj.kind)
     const entries = Object.entries(obj)

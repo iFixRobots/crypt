@@ -618,7 +618,7 @@ fn shelf_allows(act: Act) -> bool {
     match act {
         .Shortcuts | .Automatic { .. } | .Download { .. } => true
         .Shelf { .. } | .Back | .Compose | .ComposeFrom { .. } | .Undo | .SearchOpen | .SearchAccount { .. } => true
-        .ToggleFolders | .PlacePick { .. } | .CheckMail | .InboxCheck { .. } | .DraftsList | .DraftReopen | .TaskList | .Out { .. } => true
+        .ToggleFolders | .PlacePick { .. } | .CheckMail | .CheckAccount { .. } | .InboxCheck { .. } | .DraftsList | .DraftReopen | .TaskList | .Out { .. } => true
         .SetSplit { .. } | .SetDark { .. } | .SetDensity { .. } | .TextSize { .. } | .ArchiveCodes { .. } | .PrefsOpen => true
         .Nav { .. } | .Native { .. } => true
         .SignatureOpen { .. } | .FromMenu { .. } | .ImapChoose { .. } | .NameAccount { .. } => true

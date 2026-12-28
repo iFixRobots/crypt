@@ -94,7 +94,13 @@ fn prf_height(s: Shell, inner: f32) -> f32 {
     let keychain: f32 = if prf_keychain_locked(s) > 0 && !s.draft.open { PRF_KEYCHAIN_H } else { 0.0 }
     let automatic = if s.online || s.setup.signed.len() != 0 { PRF_NOTE_Y + prf_note_h(inner) + 6.0 } else { 0.0 }
     let network = if s.dir.download || limited_downloads(s) { HEADING_H + PRF_NOTE_Y + prf_note_h(inner) + 6.0 } else { 0.0 }
-    let accounts = std.num.max<u64>(1, s.dir.accounts.len())
+    let accounts_h: f32 = if s.dir.accounts.len() == 0 {
+        PRF_ACCOUNT_H
+    } else {
+        let sum: f32 = 0.0
+        for a in s.dir.accounts { sum += prf_account_height(s, a, inner) }
+        sum
+    }
     let count = prf_senders(s).len()
     let signatures: f32 = if count > 0 { HEADING_H + count.to_f32() * PRF_ACCOUNT_H } else { 0.0 }
     let code_row = PRF_NOTE_Y + prf_note_h(inner) + 6.0
@@ -103,7 +109,7 @@ fn prf_height(s: Shell, inner: f32) -> f32 {
     // Split view's row and the sidebar's each carry a sentence; the other four are plain rows (including layout).
     keychain + automatic + network + codes + photo_settings_h(s, inner) + signatures + snippets_settings_h(s) + 2.0 * PRF_PAD + PRF_TITLE_H + 3.0 * HEADING_H + 4.0 * PRF_ROW_H
         + 2.0 * (PRF_NOTE_Y + prf_note_h(inner) + 6.0)
-        + accounts.to_f32() * PRF_ACCOUNT_H + adding + beacon_prefs_height(s, inner) + native_prefs_height(s, inner) + system_general_height(s) + appearance_prefs_height(s) + text_size_prefs_height(s)
+        + accounts_h + adding + beacon_prefs_height(s, inner) + native_prefs_height(s, inner) + system_general_height(s) + appearance_prefs_height(s) + text_size_prefs_height(s)
         + keymap_prefs_height(s)
 }
 
@@ -276,27 +282,191 @@ fn prf_cell(s: Shell, k: Look, key: str, words: str, level: u8, mut v: ui.View<A
     v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
 }
 
-fn sync_status(a: Account) -> str {
+fn trouble_account_label(s: Shell, account: str) -> str {
+    for a in s.dir.accounts {
+        if a.id == account {
+            if a.name.len() > 0 { return a.name.clone() }
+            if a.address.len() > 0 { return a.address.clone() }
+            break
+        }
+    }
+    account.clone()
+}
+
+fn trouble_server_name(a: Account) -> str {
+    if a.google { return "Gmail" }
+    if a.server.len() > 0 { return a.server.clone() }
+    "the server"
+}
+
+fn sync_status(s: Shell, a: Account) -> str {
+    let host_offline = s.net.down || s.dir.network == "Offline"
     match a.trouble {
         "SignIn" => "Sign in again"
         "Certificate" => "Certificate error"
         "ServerRefusing" => "Server refused"
         "Storage" => "Couldn’t save"
-        "Offline" => "Offline"
+        "Offline" => if !host_offline && a.trouble_reason == "serverUnreachable" { "Can’t reach server" } else { "Offline" }
         "Keychain" => "Keychain locked"
         "" => ""
-        _ => "Couldn’t check mail"
+        _ => match a.trouble_reason {
+            "timeout" => "Timed out"
+            "rateLimited" => "Rate limited"
+            "serverUnavailable" => "Server unavailable"
+            "serverRefused" => "Server refused"
+            "permissionDenied" => "Access denied"
+            "invalidEndpoint" => "Invalid server"
+            "mailboxMissing" => "Mailbox missing"
+            "invalidResponse" | "invalidJsonShape" | "protocolError" => "Unexpected reply"
+            "transportFailed" => "Connection failed"
+            "invalidCheckpoint" => "Sync reset needed"
+            "limitExceeded" => "Sync limit reached"
+            "unsupported" => "Unsupported"
+            _ => "Couldn’t check mail"
+        }
     }
+}
+
+fn sync_trouble_detail(s: Shell, a: Account) -> str {
+    if a.trouble == "" { return "" }
+    let host_offline = s.net.down || s.dir.network == "Offline"
+    let srv = trouble_server_name(a)
+    let since = if a.trouble_since_ms > 0 { " since ${fmt_list_date(a.trouble_since_ms.to_i64(), s.clock)}" } else { "" }
+    let tries = if a.trouble_attempts > 1 { " · ${fmt_count(a.trouble_attempts)} tries" } else { "" }
+    match a.trouble {
+        "Keychain" => "Keychain is locked. Unlock Keychain to check this account."
+        "SignIn" => "Needs to be signed in again."
+        "Certificate" => "The certificate for ${srv} isn’t trusted."
+        "Storage" => "Mail couldn’t be saved on this device."
+        "Offline" => {
+            if host_offline { "Offline${since}." }
+            else { "Can’t reach ${srv}${since}${tries}." }
+        }
+        "ServerRefusing" => {
+            if a.trouble_reason == "signInNeeded" {
+                "${srv} refused sign-in${since}${tries}."
+            } else {
+                "${srv} refused the connection${since}${tries}."
+            }
+        }
+        _ => match a.trouble_reason {
+            "timeout" => "${srv} timed out${since}${tries}."
+            "rateLimited" => "${srv} asked Crypt to slow down${since}${tries}."
+            "serverUnavailable" => "${srv} has been unavailable${since}${tries}."
+            "serverRefused" => "${srv} refused the connection${since}${tries}."
+            "permissionDenied" => "${srv} denied access. Sign in again to restore it."
+            "invalidEndpoint" => "The saved server address isn’t valid. Remove and add this account again to update it."
+            "mailboxMissing" => "The mailbox wasn’t found on ${srv}${since}."
+            "invalidResponse" | "invalidJsonShape" | "protocolError" => "Unexpected reply from ${srv}${since}${tries}."
+            "transportFailed" => "Connection to ${srv} failed${since}${tries}."
+            "invalidCheckpoint" => "Sync state with ${srv} needs to reset. Try again."
+            "limitExceeded" => "A message or folder exceeded Crypt’s sync limit on ${srv}."
+            "unsupported" => "${srv} doesn’t support an operation Crypt needed."
+            _ => if a.server.len() > 0 || a.google { "Not syncing with ${srv}${since}${tries}." } else { "Not syncing${since}${tries}." }
+        }
+    }
+}
+
+fn prf_has_session(s: Shell, id: str) -> bool {
+    s.setup.signed.contains(id) || s.bound_imap.contains(id) || s.bound_write.contains(id) || s.out.online_send.contains(id)
+}
+
+fn prf_can_check(s: Shell, a: Account) -> bool {
+    !s.draft.open && !a.demo && a.trouble != "" && a.trouble != "Keychain" && prf_has_session(s, a.id)
+}
+
+fn prf_can_rejoin(s: Shell, a: Account) -> bool {
+    if !s.setup.offered || s.draft.open || !(a.imap || (secure_input() && a.google)) { return false }
+    if !s.setup.signed.contains(a.id) && (s.bound_imap.contains(a.id) || s.bound_write.contains(a.id) || s.out.online_send.contains(a.id)) {
+        return false
+    }
+    true
+}
+
+fn prf_trouble_rejoin(s: Shell, a: Account) -> bool {
+    if a.trouble == "" || a.trouble == "Keychain" || a.trouble_reason == "invalidEndpoint" || !prf_can_rejoin(s, a) { return false }
+    a.trouble == "SignIn" || a.trouble == "ServerRefusing" || a.trouble == "Certificate"
+        || a.trouble_reason == "permissionDenied"
+        || !s.setup.signed.contains(a.id)
+}
+
+fn prf_account_height(s: Shell, a: Account, inner: f32) -> f32 {
+    if a.trouble == "" { return PRF_ACCOUNT_H }
+    let two = prf_can_check(s, a) && prf_trouble_rejoin(s, a)
+    PRF_ACCOUNT_H + (if two { 92.0 } else if inner >= 450.0 { 64.0 } else { 80.0 })
+}
+
+fn sync_trouble_tone(k: Look, a: Account) -> ui.Color {
+    if a.trouble == "SignIn" || a.trouble == "Certificate" || a.trouble == "Storage" || a.trouble_reason == "permissionDenied" || a.trouble_reason == "invalidEndpoint" {
+        k.bad
+    } else if a.trouble == "Keychain" {
+        k.warn
+    } else {
+        k.muted
+    }
+}
+
+fn prf_account_trouble(s: Shell, k: Look, a: Account, mut v: ui.View<Act>) {
+    let detail = sync_trouble_detail(s, a)
+    if detail == "" { return }
+    let show_unlock = !s.draft.open && a.trouble == "Keychain"
+    let show_retry = prf_can_check(s, a)
+    let show_rejoin = prf_trouble_rejoin(s, a)
+    let checking = beacon_checking_account(s, a.id)
+    let icon_name = if a.trouble == "Keychain" { "lock" } else { "exclamationmark.triangle" }
+    let tone = sync_trouble_tone(k, a)
+    let floor = well_style(k, k.well_sheet, R_WELL)
+    let wrap = v.open_col("trouble", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
+    paper.v_pad(mut v, insets(0.0, 2.0, 0.0, 8.0))
+    if show_retry && show_rejoin {
+        let box = v.open_col("box", ui.Box { w: .Fill, h: .Hug, gap: 8.0 })
+        paper.v_style(mut v, ui.Style { pad: insets(12.0, 9.0, 10.0, 9.0), ..floor })
+        let top = v.open_row("detail_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Start })
+        symbol(mut v, "icon", icon_name, 15.0, 13.0, tone)
+        v.text_box("detail", detail, .Fill, .Hug, v.style(ui.Style { font: font(PT_META, ui.FACE_REGULAR) }))
+        ink(mut v, k.text)
+        v.end(move top)
+        let btns = v.open_row("btns", ui.Box { w: .Fill, h: .Fixed(26.0), gap: 8.0, align: .Center })
+        v.spacer("indent", .Fixed(23.0), .Fixed(1.0))
+        let _ = key_button(mut v, "retry", if checking { "Checking…" } else { "Retry" }, 26.0, s,
+            .CheckAccount { account: a.id.clone() })
+        pane_key_words(mut v, 26.0)
+        let _ = key_button(mut v, "rejoin", "Sign in again", 26.0, s, .SetupRejoin { account: a.id.clone() })
+        pane_key_words(mut v, 26.0)
+        v.spacer("end", .Fill, .Fixed(1.0))
+        v.end(move btns)
+        v.end(move box)
+    } else {
+        let box = v.open_row("box", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center })
+        paper.v_style(mut v, ui.Style { pad: insets(12.0, 8.0, 8.0, 8.0), ..floor })
+        symbol(mut v, "icon", icon_name, 15.0, 13.0, tone)
+        v.text_box("detail", detail, .Fill, .Hug, v.style(ui.Style { font: font(PT_META, ui.FACE_REGULAR) }))
+        ink(mut v, k.text)
+        if show_unlock {
+            let _ = key_button(mut v, "unlock", "Unlock Keychain", 26.0, s, .UnlockKeychain { account: a.id.clone() })
+            pane_key_words(mut v, 26.0)
+        } else if show_retry {
+            let _ = key_button(mut v, "retry", if checking { "Checking…" } else { "Retry" }, 26.0, s,
+                .CheckAccount { account: a.id.clone() })
+            pane_key_words(mut v, 26.0)
+        } else if show_rejoin {
+            let _ = key_button(mut v, "rejoin", "Sign in again", 26.0, s, .SetupRejoin { account: a.id.clone() })
+            pane_key_words(mut v, 26.0)
+        }
+        v.end(move box)
+    }
+    v.end(move wrap)
 }
 
 /// An account as the directory has it: its name, its address, and whether it can't send.
 fn prf_account(s: Shell, k: Look, a: Account, index: u64, mut v: ui.View<Act>) {
     let named = a.name.len() > 0
-    let cell = v.open_col_ix(index, ui.Box { w: .Fill, h: .Fixed(PRF_ACCOUNT_H), gap: 0.0 })
-    let actions = v.open_row("actions", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center })
+    let troubled = a.trouble != ""
+    let cell = v.open_col_ix(index, ui.Box { w: .Fill, h: if troubled { .Hug } else { .Fixed(PRF_ACCOUNT_H) }, gap: 0.0 })
+    let actions = v.open_row("actions", ui.Box { w: .Fill, h: .Fixed(PRF_ACCOUNT_H), gap: 6.0, align: .Center })
     let box = v.open_stack("account", ui.Box { w: .Fill, h: .Fill })
-    let issue = sync_status(a)
-    let rejoin = s.setup.offered && !s.draft.open && !s.setup.signed.contains(a.id) && a.trouble == "SignIn"
+    let issue = sync_status(s, a)
+    let rejoin_in_well = prf_trouble_rejoin(s, a)
     let hint = if issue == "" { "Rename ${a.name}" } else { "Rename ${a.name}. ${issue}" }
     let edit = hit(mut v, "edit", hint, ui.Color.clear(), k.sheet_lift,
         s.hover, R_SHEET_ROW, .NameAccount { account: a.id.clone() })
@@ -308,25 +478,21 @@ fn prf_account(s: Shell, k: Look, a: Account, index: u64, mut v: ui.View<Act>) {
     if show { line(mut v, "address", a.address, .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), k.muted) }
     if edit == s.hover { label(mut v, "rename", "Rename", font(PT_META, ui.FACE_MEDIUM), k.muted) }
     else if issue != "" {
-        if !rejoin && !(a.trouble == "Keychain" && !s.draft.open) {
-            label(mut v, "issue", issue, font(PT_META, ui.FACE_MEDIUM), if a.trouble == "Keychain" { k.warn } else { k.text })
+        if !(a.trouble == "SignIn" && rejoin_in_well) && !(a.trouble == "Keychain" && !s.draft.open) {
+            label(mut v, "issue", issue, font(PT_META, ui.FACE_MEDIUM), sync_trouble_tone(k, a))
         }
     }
     else if !a.can_send { label(mut v, "limit", if a.can_draft { "Local drafts" } else { "Read only" }, font(PT_META, ui.FACE_REGULAR), k.faint) }
     v.end(move row)
     v.end(move box)
-    if a.trouble == "Keychain" && !s.draft.open {
-        let _ = key_button(mut v, "unlock", "Unlock Keychain", 26.0, s, .UnlockKeychain { account: a.id.clone() })
-        pane_key_words(mut v, 26.0)
-    }
-    if s.setup.offered && !s.draft.open && secure_input() && a.google && (!s.setup.signed.contains(a.id) || !a.can_send) {
-        setup_link(s, k, "google", if rejoin || s.setup.signed.contains(a.id) { "Sign in again" } else { "Sign in" },
+    if !rejoin_in_well && s.setup.offered && !s.draft.open && secure_input() && a.google && (!s.setup.signed.contains(a.id) || !a.can_send) {
+        setup_link(s, k, "google", if s.setup.signed.contains(a.id) { "Sign in again" } else { "Sign in" },
             "Sign in with Google for ${a.address}", .SetupRejoin { account: a.id.clone() }, mut v)
-    } else if s.setup.offered && !s.draft.open && a.imap && !s.out.online_send.contains(a.id) {
+    } else if !rejoin_in_well && s.setup.offered && !s.draft.open && a.imap && !s.out.online_send.contains(a.id) {
         if s.setup.signed.contains(a.id) {
             setup_link(s, k, "sending", "Set up sending", "Set up sending for ${a.address}", .SetupSending { account: a.id.clone() }, mut v)
-        } else {
-            setup_link(s, k, "connect", if rejoin { "Sign in again" } else { "Sign in" }, "Sign in to ${a.address}", .SetupRejoin { account: a.id.clone() }, mut v)
+        } else if !prf_has_session(s, a.id) {
+            setup_link(s, k, "connect", "Sign in", "Sign in to ${a.address}", .SetupRejoin { account: a.id.clone() }, mut v)
         }
     }
     if s.setup.offered && !s.draft.open && s.setup.signed.contains(a.id) {
@@ -334,6 +500,7 @@ fn prf_account(s: Shell, k: Look, a: Account, index: u64, mut v: ui.View<Act>) {
     }
     if !s.draft.open { extra_prefs_account(s, k, a, mut v) }
     v.end(move actions)
+    if troubled { prf_account_trouble(s, k, a, mut v) }
     v.end(move cell)
 }
 

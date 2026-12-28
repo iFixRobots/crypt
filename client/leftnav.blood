@@ -592,7 +592,7 @@ fn nav_foot(mut v: ui.View<Act>, s: Shell, k: Look) {
 /// in the stronger tone where only the person can put it right. A press opens Settings.
 fn nav_trouble(mut v: ui.View<Act>, s: Shell, k: Look, i: u64, a: Account) {
     let name = if a.name.len() > 0 { a.name.clone() } else { a.address.clone() }
-    let issue = sync_status(a)
+    let issue = sync_status(s, a)
     let words = "${name} · ${issue}"
     let cell = v.open_col_ix(i, ui.Box { w: .Fill, h: .Fixed(24.0), gap: 0.0 })
     let box = v.open_stack("row", ui.Box { w: .Fill, h: .Fill })
@@ -602,7 +602,7 @@ fn nav_trouble(mut v: ui.View<Act>, s: Shell, k: Look, i: u64, a: Account) {
     v.decorative()
     paper.v_pad(mut v, insets(10.0, 0.0, 10.0, 0.0))
     line(mut v, "words", words, .Fill, PANE_META_LH, font(PT_META, ui.FACE_REGULAR),
-        if a.trouble == "SignIn" { k.bad } else if a.trouble == "Keychain" { k.warn } else { k.muted })
+        sync_trouble_tone(k, a))
     v.end(move c)
     v.end(move box)
     v.end(move cell)

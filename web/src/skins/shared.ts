@@ -1,15 +1,122 @@
 import type { Actions } from "../actions"
 import { el, keycaps, modSymbol } from "../dom"
-import { fmtCount, fmtUnread } from "../format"
+import { fmtCount, fmtRowTime, fmtUnread, isAccountGoogle } from "../format"
 import { icon } from "../icons"
-import type { AccountTrouble, AppState } from "../types"
+import type { AccountTrouble, AppState, ViewClock } from "../types"
 import { populateFolderNav } from "../views/folders"
 
-export function troubleLabel(t: AccountTrouble): string {
+export function troubleLabel(t: AccountTrouble, offline = false): string {
   if (t.reason === "keychainWouldAsk" || t.kind === "Keychain") return "Keychain locked"
   if (t.kind === "SignIn") return "Sign in again"
-  if (t.kind === "Offline") return "Offline"
-  return t.kind || "Account trouble"
+  if (t.kind === "Certificate") return "Certificate error"
+  if (t.kind === "ServerRefusing") return "Server refused"
+  if (t.kind === "Storage") return "Couldn’t save"
+  if (t.kind === "Offline") {
+    return !offline && t.reason === "serverUnreachable" ? "Can’t reach server" : "Offline"
+  }
+  switch (t.reason) {
+    case "timeout":
+      return "Timed out"
+    case "rateLimited":
+      return "Rate limited"
+    case "serverUnavailable":
+      return "Server unavailable"
+    case "serverRefused":
+      return "Server refused"
+    case "permissionDenied":
+      return "Access denied"
+    case "invalidEndpoint":
+      return "Invalid server"
+    case "mailboxMissing":
+      return "Mailbox missing"
+    case "invalidResponse":
+    case "invalidJsonShape":
+    case "protocolError":
+      return "Unexpected reply"
+    case "transportFailed":
+      return "Connection failed"
+    case "invalidCheckpoint":
+      return "Sync reset needed"
+    case "limitExceeded":
+      return "Sync limit reached"
+    case "unsupported":
+      return "Unsupported"
+    default:
+      return "Couldn’t check mail"
+  }
+}
+
+export function troubleSeverity(t: AccountTrouble): "error" | "warn" | "muted" {
+  if (t.reason === "keychainWouldAsk" || t.kind === "Keychain") return "warn"
+  if (
+    t.kind === "SignIn" ||
+    t.kind === "Certificate" ||
+    t.kind === "Storage" ||
+    t.reason === "permissionDenied" ||
+    t.reason === "invalidEndpoint"
+  ) {
+    return "error"
+  }
+  return "muted"
+}
+
+export function troubleDetail(
+  t: AccountTrouble,
+  server: string | null | undefined,
+  kind: string,
+  offline: boolean,
+  clock: ViewClock | null = null,
+): string {
+  const srv = isAccountGoogle(kind) ? "Gmail" : server || "the server"
+  const when = t.since_ms > 0 ? fmtRowTime(t.since_ms, clock) : ""
+  const since = when ? ` since ${when}` : ""
+  const tries = t.attempts > 1 ? ` · ${fmtCount(t.attempts)} tries` : ""
+  if (t.reason === "keychainWouldAsk" || t.kind === "Keychain") {
+    return "Keychain is locked. Unlock Keychain in the desktop app to check this account."
+  }
+  if (t.kind === "SignIn") return "Needs to be signed in again in the desktop app."
+  if (t.kind === "Certificate") return `The certificate for ${srv} isn’t trusted.`
+  if (t.kind === "Storage") return "Mail couldn’t be saved on this device."
+  if (t.kind === "Offline") {
+    return offline ? `Offline${since}.` : `Can’t reach ${srv}${since}${tries}.`
+  }
+  if (t.kind === "ServerRefusing") {
+    return t.reason === "signInNeeded"
+      ? `${srv} refused sign-in${since}${tries}.`
+      : `${srv} refused the connection${since}${tries}.`
+  }
+  switch (t.reason) {
+    case "timeout":
+      return `${srv} timed out${since}${tries}.`
+    case "rateLimited":
+      return `${srv} asked Crypt to slow down${since}${tries}.`
+    case "serverUnavailable":
+      return `${srv} has been unavailable${since}${tries}.`
+    case "serverRefused":
+      return `${srv} refused the connection${since}${tries}.`
+    case "permissionDenied":
+      return `${srv} denied access. Sign in again in the desktop app.`
+    case "invalidEndpoint":
+      return "The saved server address isn’t valid. Remove and add this account again in the desktop app."
+    case "mailboxMissing":
+      return `The mailbox wasn’t found on ${srv}${since}.`
+    case "invalidResponse":
+    case "invalidJsonShape":
+    case "protocolError":
+      return `Unexpected reply from ${srv}${since}${tries}.`
+    case "transportFailed":
+      return `Connection to ${srv} failed${since}${tries}.`
+    case "invalidCheckpoint":
+      return `Sync state with ${srv} needs to reset. Try again.`
+    case "limitExceeded":
+      return `A message or folder exceeded Crypt’s sync limit on ${srv}.`
+    case "unsupported":
+      return `${srv} doesn’t support an operation Crypt needed.`
+    default:
+      return isAccountGoogle(kind) || server
+        ? `Not syncing with ${srv}${since}${tries}.`
+        : `Not syncing${since}${tries}.`
+  }
 }
 
 export function canCompose(state: AppState): boolean {
@@ -47,13 +154,14 @@ export function unreadSummary(state: AppState, compact = false): string {
   const activeTab = state.scope === "@inboxes" ? tabs.find((t) => t.id === activeTabId) : undefined
   const unread = activeTab ? activeTab.unread : (state.view?.count.unread ?? state.dir?.inbox.unread ?? 0)
   const base = fmtUnread(unread, compact)
+  const offline = state.offline || state.dir?.network === "Offline"
   const trouble = state.dir?.accounts.find((a) => a.trouble)?.trouble
-  const issue = state.offline
+  const issue = offline
     ? "Offline"
     : state.checking
       ? "Checking…"
       : trouble
-        ? troubleLabel(trouble)
+        ? troubleLabel(trouble, offline)
         : ""
   return issue ? `${base} · ${issue}` : base
 }

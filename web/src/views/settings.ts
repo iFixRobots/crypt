@@ -3,7 +3,7 @@ import { el, keycaps } from "../dom"
 import { isAccountGoogle } from "../format"
 import { icon } from "../icons"
 import { UI_SKINS } from "../skins"
-import { troubleLabel } from "../skins/shared"
+import { troubleDetail, troubleLabel, troubleSeverity } from "../skins/shared"
 import {
   ACCENTS,
   DENSITIES,
@@ -74,6 +74,8 @@ export function renderSettings(state: AppState, actions: Actions): HTMLElement {
 
   const accounts = state.dir?.accounts ?? []
   const accountsSection = el("div", null)
+  const offline = state.offline || state.dir?.network === "Offline"
+  const clock = state.view?.clock ?? null
   if (accounts.length > 0) {
     accountsSection.appendChild(el("div", { class: "settings-divider" }))
     accountsSection.appendChild(el("div", { class: "settings-section" }, "Accounts"))
@@ -81,52 +83,85 @@ export function renderSettings(state: AppState, actions: Actions): HTMLElement {
       const nonGoogle = !isAccountGoogle(acct.info.kind)
       const canChooseDefault = acct.identities.filter((i) => i.verified).length > 1 || acct.sender_aliases.length > 0
       const aliasCount = acct.sender_aliases.length
+      const trouble = acct.trouble
+      const isKeychain = trouble ? trouble.reason === "keychainWouldAsk" || trouble.kind === "Keychain" : false
+      const severity = trouble ? troubleSeverity(trouble) : "muted"
+      const addrLine = el("div", { class: "account-addr" }, acct.info.address || "")
+      if (trouble) {
+        if (acct.info.address) addrLine.appendChild(document.createTextNode(" · "))
+        addrLine.appendChild(
+          el("span", { class: `account-status is-${severity}` }, troubleLabel(trouble, offline)),
+        )
+      }
       accountsSection.appendChild(
         el(
           "div",
           { class: "account-card" },
           el(
             "div",
-            { class: "account-info" },
-            el("div", { class: "account-name" }, acct.info.name || acct.info.address || ""),
+            { class: "account-card-row" },
             el(
               "div",
-              { class: "account-addr" },
-              (acct.info.address || "") + (acct.trouble ? ` · ${troubleLabel(acct.trouble)}` : ""),
+              { class: "account-info" },
+              el("div", { class: "account-name" }, acct.info.name || acct.info.address || ""),
+              addrLine,
+            ),
+            el(
+              "div",
+              { class: "account-actions" },
+              canChooseDefault
+                ? el(
+                    "button",
+                    {
+                      class: "key-btn is-sm",
+                      type: "button",
+                      onClick: () => {
+                        actions.closeSettings()
+                        actions.openPalette({ kind: "fromDefault", account: acct.info.id })
+                      },
+                    },
+                    "Default sender",
+                  )
+                : null,
+              nonGoogle
+                ? el(
+                    "button",
+                    {
+                      class: "key-btn is-sm",
+                      type: "button",
+                      onClick: () => {
+                        actions.closeSettings()
+                        actions.openPalette({ kind: "aliases", account: acct.info.id })
+                      },
+                    },
+                    aliasCount > 0 ? `Sender aliases (${aliasCount})` : "Sender aliases",
+                  )
+                : null,
             ),
           ),
-          el(
-            "div",
-            { class: "account-actions" },
-            canChooseDefault
-              ? el(
-                  "button",
-                  {
-                    class: "key-btn is-sm",
-                    type: "button",
-                    onClick: () => {
-                      actions.closeSettings()
-                      actions.openPalette({ kind: "fromDefault", account: acct.info.id })
-                    },
-                  },
-                  "Default sender",
-                )
-              : null,
-            nonGoogle
-              ? el(
-                  "button",
-                  {
-                    class: "key-btn is-sm",
-                    type: "button",
-                    onClick: () => {
-                      actions.closeSettings()
-                      actions.openPalette({ kind: "aliases", account: acct.info.id })
-                    },
-                  },
-                  aliasCount > 0 ? `Sender aliases (${aliasCount})` : "Sender aliases",
-                )
-              : null,
-          ),
+          trouble
+            ? el(
+                "div",
+                { class: `account-trouble is-${severity}` },
+                el(
+                  "div",
+                  { class: "account-trouble-text" },
+                  troubleDetail(trouble, acct.server, acct.info.kind, offline, clock),
+                ),
+                !isKeychain
+                  ? el(
+                      "button",
+                      {
+                        class: "key-btn is-sm",
+                        type: "button",
+                        disabled: state.checking,
+                        onClick: () => actions.checkAccount(acct.info.id),
+                      },
+                      state.checking ? "Checking…" : "Retry",
+                    )
+                  : null,
+              )
+            : null,
         ),
       )
     }

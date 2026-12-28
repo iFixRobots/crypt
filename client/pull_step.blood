@@ -215,20 +215,49 @@ pub fn active_pull_conflicts(active: ActivePull, parked: ParkedPulls, work: Work
     }
 }
 
-/// Record how a pull ended. A refused sign-in is tried again before anyone is asked for it.
-fn pull_outcome(mut db: sqlite.Db, account: str, reason: str, now_ms: u64)
-    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    if reason == "SignIn" { post.sign_in_refused(mut db, account, now_ms)? }
-    else { post.sync_outcome(mut db, account, reason, now_ms)? }
+pub struct PullTrouble {
+    kind: str = ""
+    reason: str = ""
 }
 
-priv fn pull_err_reason(e: provider.ProviderError) -> str {
+fn pull_outcome(mut db: sqlite.Db, account: str, trouble: PullTrouble, now_ms: u64)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if trouble.kind == "SignIn" { post.sign_in_refused(mut db, account, now_ms)? }
+    else { post.sync_outcome_reason(mut db, account, trouble.kind, trouble.reason, now_ms)? }
+}
+
+priv fn pull_failure_reason(f: provider.ProviderFailure) -> str {
+    if f.reason == "timeout" || f.reason == "rateLimited" || f.reason == "serverUnavailable"
+        || f.reason == "invalidResponse" || f.reason == "invalidJsonShape"
+        || f.reason == "transportFailed" || f.reason == "invalidEndpoint" {
+        return f.reason.clone()
+    }
+    match f.kind {
+        .RateLimited => "rateLimited"
+        .Permission => "permissionDenied"
+        .NotFound => "mailboxMissing"
+        .Unavailable => "serverUnavailable"
+        .InvalidResponse => "invalidResponse"
+        .Limit => "limitExceeded"
+        .Refused => "serverRefused"
+        .InvalidRequest => "invalidRequest"
+    }
+}
+
+fn pull_err_trouble(e: provider.ProviderError) -> PullTrouble {
     match e {
-        .Authorization => "SignIn"
-        .Tls => "Certificate"
-        .Offline => "Offline"
-        .Refused => "ServerRefusing"
-        _ => "Other"
+        .Authorization => PullTrouble { kind: "SignIn", reason: "signInNeeded" }
+        .Tls => PullTrouble { kind: "Certificate", reason: "tlsFailed" }
+        .Offline => PullTrouble { kind: "Offline", reason: "serverUnreachable" }
+        .Refused => PullTrouble { kind: "ServerRefusing", reason: "serverRefused" }
+        .Throttled | .RetryAfter { .. } => PullTrouble { kind: "Other", reason: "rateLimited" }
+        .Protocol => PullTrouble { kind: "Other", reason: "protocolError" }
+        .InvalidCheckpoint => PullTrouble { kind: "Other", reason: "invalidCheckpoint" }
+        .Gone => PullTrouble { kind: "Other", reason: "mailboxMissing" }
+        .Limit => PullTrouble { kind: "Other", reason: "limitExceeded" }
+        .Unsupported => PullTrouble { kind: "Other", reason: "unsupported" }
+        .Provider { failure } => PullTrouble { kind: "Other", reason: pull_failure_reason(failure) }
+        _ => PullTrouble { kind: "Other", reason: "" }
     }
 }
 
@@ -403,17 +432,14 @@ pub fn active_pull_begin(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: 
     let kind = login.kind.clone()
     let skip_meta = login.skip_meta
     let rev = post.revision(mut db)?
-    let opened: Result<(bool, ActivePull), str> = try {
+    let opened: Result<(bool, ActivePull), PullTrouble> = try {
         let pair = if kind == "gmail" { active_open_gmail(mut db, login)? } else { active_open_imap(mut db, login)? }
         .Ok(move pair)
     } catch {
         sqlite.SqliteError { kind: k, extended, offset, message } =>
             fail sqlite.SqliteError { kind: k, extended, offset, message: message.clone() }
-        provider.ProviderError.Authorization => .Err("SignIn")
-        provider.ProviderError.Tls => .Err("Certificate")
-        provider.ProviderError.Offline => .Err("Offline")
-        provider.ProviderError.Refused => .Err("ServerRefusing")
-        _ => .Err("Other")
+        post.Fault { .. } => .Err(PullTrouble { kind: "Other", reason: "localSyncError" })
+        e => .Err(pull_err_trouble(e))
     }
     match move opened {
         .Ok((has_more, next_active)) => {
@@ -424,10 +450,10 @@ pub fn active_pull_begin(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: 
             }
             PullBegin { attempted: true, changed: post.revision(mut db)? != rev }
         }
-        .Err(reason) => {
+        .Err(trouble) => {
             let gone = rx.is_closed()
             if !gone {
-                let _ = try { pull_outcome(mut db, account.clone(), reason, wall_ms())?; () } catch { _ => () }
+                let _ = try { pull_outcome(mut db, account.clone(), trouble, wall_ms())?; () } catch { _ => () }
                 pull_record_err(mut sched, account, wall_ms())
             }
             PullBegin { attempted: true, changed: !gone, failed: true }
@@ -460,18 +486,18 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
             let committed = false
             let meta: u64 = 0
             let paused = false
-            let err_reason: Option<str> = .None
-            while err_reason is .None && idx < changes.len() {
+            let err_trouble: Option<PullTrouble> = .None
+            while err_trouble is .None && idx < changes.len() {
                 if fetched >= AUTOSYNC_PULL_ITEMS { paused = true; break }
                 let ch = changes[idx].clone()
                 idx += 1
                 match ch {
                     .Present { key, .. } => {
-                        let got: Result<post.SyncItem, str> = try {
+                        let got: Result<post.SyncItem, PullTrouble> = try {
                             let item = imap_item(mut link, place, key, mut size)?
                             .Ok(move item)
                         } catch {
-                            e => .Err(pull_err_reason(e))
+                            e => .Err(pull_err_trouble(e))
                         }
                         match move got {
                             .Ok(item) => {
@@ -479,7 +505,7 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                                 batch.items.push(move item)
                                 if revisit.len() > 0 { skip_visited(mut revisit, key) }
                             }
-                            .Err(r) => { err_reason = .Some(r); break }
+                            .Err(t) => { err_trouble = .Some(t); break }
                         }
                         break
                     }
@@ -503,34 +529,34 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                         meta += 1
                         if meta >= 32 { break }
                     }
-                    _ => { err_reason = .Some("Other"); break }
+                    _ => { err_trouble = .Some(PullTrouble { kind: "Other", reason: "protocolError" }); break }
                 }
             }
-            if err_reason is .None && !paused && idx >= changes.len() && ridx < revisit.len() {
+            if err_trouble is .None && !paused && idx >= changes.len() && ridx < revisit.len() {
                 if fetched >= AUTOSYNC_PULL_ITEMS {
                     paused = true
                 } else {
                     let key = revisit[ridx].clone()
                     ridx += 1
-                    let got: Result<post.SyncItem, str> = try {
+                    let got: Result<post.SyncItem, PullTrouble> = try {
                         let item = imap_item(mut link, place, key, mut size)?
                         .Ok(move item)
                     } catch {
-                        e => .Err(pull_err_reason(e))
+                        e => .Err(pull_err_trouble(e))
                     }
                     match move got {
                         .Ok(item) => { if item is .Mail(_) { fetched += 1 }; batch.items.push(move item) }
-                        .Err(r) => { err_reason = .Some(r) }
+                        .Err(t) => { err_trouble = .Some(t) }
                     }
                 }
             }
-            if err_reason is .Some(reason) {
+            if err_trouble is .Some(trouble) {
                 if batch.items.len() > 0 {
                     let _ = try { let _ = pull_items(mut db, batch, mut result)?; () } catch { _ => () }
                 }
                 provider.ImapLink.close(move link)
                 if !rx.is_closed() {
-                    let _ = try { pull_outcome(mut db, account.clone(), reason, now_ms)?; () } catch { _ => () }
+                    let _ = try { pull_outcome(mut db, account.clone(), trouble, now_ms)?; () } catch { _ => () }
                     pull_record_err(mut sched, account, now_ms)
                 }
                 return PullStep { committed, done: true }
@@ -557,7 +583,7 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                 }
                 if !flush_ok {
                     provider.ImapLink.close(move link)
-                    let _ = try { post.sync_outcome(mut db, account.clone(), "Other", now_ms)?; () } catch { _ => () }
+                    let _ = try { post.sync_outcome_reason(mut db, account.clone(), "Other", "localSyncError", now_ms)?; () } catch { _ => () }
                     pull_record_err(mut sched, account, now_ms)
                     return PullStep { committed, done: true }
                 }
@@ -599,7 +625,7 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                 }
                 provider.ImapLink.close(move link)
                 if !save_ok {
-                    let _ = try { post.sync_outcome(mut db, account.clone(), "Other", now_ms)?; () } catch { _ => () }
+                    let _ = try { post.sync_outcome_reason(mut db, account.clone(), "Other", "localSyncError", now_ms)?; () } catch { _ => () }
                     pull_record_err(mut sched, account, now_ms)
                 } else if finished {
                     pull_record_ok(mut sched, account, login.kind, login.skip_meta, false, now_ms)
@@ -620,6 +646,7 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
             }
             if !chunk_ok {
                 provider.ImapLink.close(move link)
+                let _ = try { post.sync_outcome_reason(mut db, account.clone(), "Other", "localSyncError", now_ms)?; () } catch { _ => () }
                 pull_record_err(mut sched, account, now_ms)
                 return PullStep { committed, done: true }
             }
@@ -630,8 +657,8 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
             let committed = false
             let meta: u64 = 0
             let paused = false
-            let err_reason: Option<str> = .None
-            while err_reason is .None && idx < changes.len() {
+            let err_trouble: Option<PullTrouble> = .None
+            while err_trouble is .None && idx < changes.len() {
                 if fetched >= AUTOSYNC_PULL_ITEMS { paused = true; break }
                 let ch = changes[idx].clone()
                 idx += 1
@@ -654,11 +681,11 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                                 fail sqlite.SqliteError { kind: k, extended, offset, message: message.clone() }
                             }
                         }
-                        let got: Result<post.SyncItem, str> = try {
+                        let got: Result<post.SyncItem, PullTrouble> = try {
                             let item = google_item(mut link, login.secret, key, known, mut size)?
                             .Ok(move item)
                         } catch {
-                            e => .Err(pull_err_reason(e))
+                            e => .Err(pull_err_trouble(e))
                         }
                         match move got {
                             .Ok(item) => {
@@ -667,7 +694,7 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                                 if item is .Mail(_) { fetched += 1 }
                                 batch.items.push(move item)
                             }
-                            .Err(r) => { err_reason = .Some(r); break }
+                            .Err(t) => { err_trouble = .Some(t); break }
                         }
                         break
                     }
@@ -683,47 +710,47 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                             meta += 1
                             if meta >= 32 { break }
                         } else {
-                            let got: Result<post.SyncItem, str> = try {
+                            let got: Result<post.SyncItem, PullTrouble> = try {
                                 let item = google_item(mut link, login.secret, key, false, mut size)?
                                 .Ok(move item)
                             } catch {
-                                e => .Err(pull_err_reason(e))
+                                e => .Err(pull_err_trouble(e))
                             }
                             match move got {
                                 .Ok(item) => { if item is .Mail(_) { fetched += 1 }; batch.items.push(move item) }
-                                .Err(r) => { err_reason = .Some(r); break }
+                                .Err(t) => { err_trouble = .Some(t); break }
                             }
                             break
                         }
                     }
-                    _ => { err_reason = .Some("Other"); break }
+                    _ => { err_trouble = .Some(PullTrouble { kind: "Other", reason: "protocolError" }); break }
                 }
             }
-            if err_reason is .None && !paused && idx >= changes.len() && ridx < revisit.len() {
+            if err_trouble is .None && !paused && idx >= changes.len() && ridx < revisit.len() {
                 if fetched >= AUTOSYNC_PULL_ITEMS {
                     paused = true
                 } else {
                     let key = revisit[ridx].clone()
                     ridx += 1
-                    let got: Result<post.SyncItem, str> = try {
+                    let got: Result<post.SyncItem, PullTrouble> = try {
                         let item = google_item(mut link, login.secret, key, false, mut size)?
                         .Ok(move item)
                     } catch {
-                        e => .Err(pull_err_reason(e))
+                        e => .Err(pull_err_trouble(e))
                     }
                     match move got {
                         .Ok(item) => { if item is .Mail(_) { fetched += 1 }; batch.items.push(move item) }
-                        .Err(r) => { err_reason = .Some(r) }
+                        .Err(t) => { err_trouble = .Some(t) }
                     }
                 }
             }
-            if err_reason is .Some(reason) {
+            if err_trouble is .Some(trouble) {
                 if batch.items.len() > 0 {
                     let _ = try { let _ = pull_items(mut db, batch, mut result)?; () } catch { _ => () }
                 }
                 provider.GmailLink.close(move link)
                 if !rx.is_closed() {
-                    let _ = try { pull_outcome(mut db, account.clone(), reason, now_ms)?; () } catch { _ => () }
+                    let _ = try { pull_outcome(mut db, account.clone(), trouble, now_ms)?; () } catch { _ => () }
                     pull_record_err(mut sched, account, now_ms)
                 }
                 return PullStep { committed, done: true }
@@ -757,7 +784,7 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                 }
                 provider.GmailLink.close(move link)
                 if !save_ok {
-                    let _ = try { post.sync_outcome(mut db, account.clone(), "Other", now_ms)?; () } catch { _ => () }
+                    let _ = try { post.sync_outcome_reason(mut db, account.clone(), "Other", "localSyncError", now_ms)?; () } catch { _ => () }
                     pull_record_err(mut sched, account, now_ms)
                 } else if finished {
                     pull_record_ok(mut sched, account, login.kind, login.skip_meta, has_more, now_ms)
@@ -778,6 +805,7 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
             }
             if !chunk_ok {
                 provider.GmailLink.close(move link)
+                let _ = try { post.sync_outcome_reason(mut db, account.clone(), "Other", "localSyncError", now_ms)?; () } catch { _ => () }
                 pull_record_err(mut sched, account, now_ms)
                 return PullStep { committed, done: true }
             }

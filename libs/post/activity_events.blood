@@ -92,25 +92,29 @@ pub fn sign_in_refused(mut db: sqlite.Db, account: str, now_ms: u64)
     let prior = find_int(mut db, "SELECT CASE kind WHEN 'SignIn' THEN ?2 WHEN 'ServerRefusing' THEN attempts ELSE 0 END
         FROM inbox_trouble WHERE account=?1", [.Text(account.clone()), .UInt(SIGN_IN_TRIES)])? ?? 0
     if prior + 1 >= SIGN_IN_TRIES.to_i64() {
-        sync_outcome_in_tx(mut db, account, "SignIn", now_ms)?
+        sync_outcome_in_tx(mut db, account, "SignIn", "signInNeeded", now_ms)?
     } else {
-        sync_outcome_in_tx(mut db, account, "ServerRefusing", now_ms)?
+        sync_outcome_in_tx(mut db, account, "ServerRefusing", "signInNeeded", now_ms)?
         // What went before was another trouble: its tries aren't refusals.
         if prior == 0 { exec(mut db, "UPDATE inbox_trouble SET attempts=1 WHERE account=?1", [.Text(account.clone())])? }
     }
     db.exec("COMMIT")?
 }
 
-priv fn sync_outcome_in_tx(mut db: sqlite.Db, account: str, trouble: str, now_ms: u64)
+priv fn sync_outcome_in_tx(mut db: sqlite.Db, account: str, trouble: str, reason: str, now_ms: u64)
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     if trouble == "" {
         exec(mut db, "DELETE FROM inbox_trouble WHERE account=?1", [.Text(account.clone())])?
         let _ = activity_note_sync(mut db, account, .None, now_ms)?
     } else {
-        exec(mut db, "INSERT INTO inbox_trouble(account,kind,since_ms,attempts)
-            SELECT id,?2,?3,1 FROM accounts WHERE id=?1
-            ON CONFLICT(account) DO UPDATE SET kind=excluded.kind,attempts=min(4294967295,inbox_trouble.attempts+1)",
-            [.Text(account.clone()), .Text(trouble.clone()), .UInt(now_ms)])?
+        exec(mut db, "INSERT INTO inbox_trouble(account,kind,since_ms,attempts,reason)
+            SELECT id,?2,?3,1,?4 FROM accounts WHERE id=?1
+            ON CONFLICT(account) DO UPDATE SET
+                since_ms=CASE WHEN inbox_trouble.kind=excluded.kind AND inbox_trouble.reason=excluded.reason THEN inbox_trouble.since_ms ELSE excluded.since_ms END,
+                attempts=CASE WHEN inbox_trouble.kind=excluded.kind AND inbox_trouble.reason=excluded.reason THEN min(4294967295,inbox_trouble.attempts+1) ELSE 1 END,
+                kind=excluded.kind,
+                reason=excluded.reason",
+            [.Text(account.clone()), .Text(trouble.clone()), .UInt(now_ms), .Text(reason.clone())])?
         let _ = activity_note_sync(mut db, account, .Some("syncFailed"), now_ms)?
     }
 }
@@ -119,16 +123,27 @@ priv fn sync_outcome_in_tx(mut db: sqlite.Db, account: str, trouble: str, now_ms
 /// counter and the watch transition atomic, never the server's diagnostic.
 pub fn sync_outcome(mut db: sqlite.Db, account: str, trouble: str, now_ms: u64)
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    sync_outcome_reason(mut db, account, trouble, "", now_ms)?
+}
+
+pub fn sync_outcome_reason(mut db: sqlite.Db, account: str, trouble: str, reason: str, now_ms: u64)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     require_current(mut db)?
     db.exec("BEGIN IMMEDIATE")?
     errdefer rollback_quiet(mut db)
-    sync_outcome_in_tx(mut db, account, trouble, now_ms)?
+    sync_outcome_in_tx(mut db, account, trouble, reason, now_ms)?
     db.exec("COMMIT")?
 }
 
 pub fn directory_trouble(mut db: sqlite.Db, account: str, mut out: Out)
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    let st = db.prepare("SELECT kind,since_ms,attempts FROM inbox_trouble WHERE account=?1")?
+    let has_reason = has_row(mut db, "SELECT 1 FROM pragma_table_info('inbox_trouble') WHERE name='reason'", [])?
+    let sql = if has_reason {
+        "SELECT kind,since_ms,attempts,reason FROM inbox_trouble WHERE account=?1"
+    } else {
+        "SELECT kind,since_ms,attempts,'' FROM inbox_trouble WHERE account=?1"
+    }
+    let st = db.prepare(sql)?
     defer { let _ = try st.close() }
     st.bind_text(1, account)?
     if !st.step()? { out.field_null("trouble"); return }
@@ -136,10 +151,13 @@ pub fn directory_trouble(mut db: sqlite.Db, account: str, mut out: Out)
     out.obj()
     let raw_kind = st.text(0)?
     let is_kc = raw_kind == "Keychain"
+    let reason = st.text(3)?
     out.field_text("kind", if is_kc { "Other" } else { raw_kind })
     out.field_int("since_ms", st.int(1)?)
     out.field_int("attempts", st.int(2)?)
     out.field_null("next_attempt_ms")
-    if is_kc { out.field_text("reason", "keychainWouldAsk") } else { out.field_null("reason") }
+    if is_kc { out.field_text("reason", "keychainWouldAsk") }
+    else if reason != "" { out.field_text("reason", reason) }
+    else { out.field_null("reason") }
     out.end_obj()
 }

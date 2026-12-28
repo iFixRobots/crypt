@@ -323,9 +323,19 @@ fn beacon_moved(at: Option<BeaconStamp>, now: BeaconStamp) -> bool {
 
 /// Whether a check for new mail waits its turn or is on its way.
 fn beacon_checking(s: Shell) -> bool {
-    if s.net.flying is .Some(r) && r.kind is .CheckMail { return true }
+    if s.net.flying is .Some(r) && (r.kind is .CheckMail | .CheckAccount { .. }) { return true }
     for q in s.net.queue {
-        if q.kind is .CheckMail { return true }
+        if q.kind is .CheckMail | .CheckAccount { .. } { return true }
+    }
+    false
+}
+
+fn beacon_checking_account(s: Shell, account: str) -> bool {
+    if s.net.flying is .Some(r) {
+        if r.kind is .CheckAccount { account: target } && target == account { return true }
+    }
+    for q in s.net.queue {
+        if q.kind is .CheckAccount { account: target } && target == account { return true }
     }
     false
 }

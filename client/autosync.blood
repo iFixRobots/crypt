@@ -235,7 +235,14 @@ fn autosync_request(mut db: sqlite.Db, mut logins: Vec<SignIn>, sched: AutoSync,
     for login in logins {
         if (target == "" || login.account == target) && first_sync_open(mut db, login)? {
             post.sign_in_again(mut db, login.account)?
-            left = true
+            if account_blocked_trouble(mut db, login.account)? {
+                let bounded = login.clone()
+                bounded.page_limit = 1
+                bounded.item_limit = AUTOSYNC_PULL_ITEMS
+                ready.push(move bounded)
+            } else {
+                left = true
+            }
         } else { ready.push(login.clone()) }
     }
     if !left { return connected_request(mut db, mut logins, command) }
