@@ -32,6 +32,48 @@ enum PicturedAnswer {
     Moved { location: str }
 }
 
+/// Outcome of fetching one remote picture.
+pub enum PictureFetch {
+    /// A verified raster picture within the caller's byte cap.
+    Picture { bytes: Vec<u8> }
+    /// The origin (or redirect hop) returned HTTP 401/403 or redirected to a sign-in page.
+    AuthRequired { host: str }
+    /// Refused by policy, failed on the wire, or not a valid raster image.
+    Failed
+}
+
+/// Whether `cookie` is safe to place in an HTTP `Cookie:` header (printable ASCII, no CR/LF/NUL, <= 16 KiB).
+fn pictured_cookie_clean(cookie: str) -> bool {
+    let n: u64 = cookie.len()
+    if n == 0 || n > 16384 { return false }
+    for i in 0..n {
+        let c: u8 = cookie.byte(i)
+        if c < 32 || c >= 127 { return false }
+    }
+    true
+}
+
+/// Whether `host` equals `domain` or is a subdomain under `.domain` (case-insensitive).
+fn pictured_host_in_domain(host: str, domain: str) -> bool {
+    let dn: u64 = domain.len()
+    let hn: u64 = host.len()
+    if dn == 0 || hn < dn { return false }
+    if hn == dn { return host.eq_ignore_ascii_case(domain) }
+    host.byte(hn - dn - 1) == '.' && host[hn - dn..hn].eq_ignore_ascii_case(domain)
+}
+
+/// Whether a redirect destination is clearly an authentication gate (sign-in / SSO page).
+fn pictured_login_target(at: PictureTarget) -> bool {
+    if at.host.eq_ignore_ascii_case("accounts.google.com") || at.host.eq_ignore_ascii_case("login.microsoftonline.com") {
+        return true
+    }
+    let path_end: u64 = std.bytes.find_byte(at.target, 0, at.target.len(), '?')
+    let p: str = std.text.ascii_lower_str(scan_text(at.target, 0, path_end))
+    p == "/log-in" || p.starts_with("/log-in/") || p == "/login" || p.starts_with("/login/")
+        || p == "/signin" || p.starts_with("/signin/") || p == "/sign-in" || p.starts_with("/sign-in/")
+        || p.starts_with("/wp-login.php")
+}
+
 /// The bytes of the picture at `url`, or nothing. `remaining` is how many more bytes the caller
 /// will take: the picture is at most that, and never more than `PICTURE_MAX_BYTES`. `denied`
 /// holds `letter.picture_key` refusal keys for hidden images in the same message, enforced on
@@ -40,24 +82,55 @@ enum PicturedAnswer {
 /// same empty answer. `via` gets the keys of the addresses it was redirected to, so that a copy that is
 /// kept can be judged as the fetch was. `vouched` (`picture_allowed_vouched`) holds for the address and for where it leads.
 pub fn fetch_picture(url: str, remaining: u64, denied: Vec<str>, vouched: bool, mut via: Vec<str>) -> Vec<u8> needs { NativeMail, MailWire, std.sys.Clock } {
+    match fetch_picture_auth(url, remaining, denied, vouched, "", "", mut via) {
+        .Picture { bytes } => move bytes,
+        _ => [],
+    }
+}
+
+/// Like `fetch_picture`, optionally attaching a sanitized `Cookie` header ONLY to hosts within
+/// `cookie_domain` (stripped on any cross-domain redirect and wiped after writing), and distinguishing
+/// `HTTP 401/403` (or redirect to a login page) as `PictureFetch.AuthRequired`.
+pub fn fetch_picture_auth(url: str, remaining: u64, denied: Vec<str>, vouched: bool,
+                          cookie: str, cookie_domain: str, mut via: Vec<str>) -> PictureFetch
+    needs { NativeMail, MailWire, std.sys.Clock } {
     let cap: u64 = if remaining < PICTURE_MAX_BYTES { remaining } else { PICTURE_MAX_BYTES }
-    if cap == 0 { return [] }
-    let got: Vec<u8> = try { pictured_fetch(url, cap, denied, vouched, mut via)? } catch { _ => [] }
+    if cap == 0 { return .Failed }
+    let auth_host: str = ""
+    let got: PictureFetch = try {
+        let bytes: Vec<u8> = pictured_fetch(url, cap, denied, vouched, cookie, cookie_domain, mut via, mut auth_host)?
+        if bytes.len() > 0 { PictureFetch.Picture { bytes: move bytes } } else { PictureFetch.Failed }
+    } catch {
+        ProviderError.Authorization => if auth_host.len() > 0 { PictureFetch.AuthRequired { host: auth_host } } else { PictureFetch.Failed }
+        _ => PictureFetch.Failed
+    }
     got
 }
 
-/// `fetch_picture`, failing where it gives nothing. The first address is admitted before the
+/// `fetch_picture_auth`, failing where it gives nothing. The first address is admitted before the
 /// clock is read. One deadline then covers every request, and each redirect has to pass
 /// `picture_follow_for` (including `denied`) before another connection is made.
-fn pictured_fetch(url: str, cap: u64, denied: Vec<str>, vouched: bool, mut via: Vec<str>) -> Vec<u8>
+fn pictured_fetch(url: str, cap: u64, denied: Vec<str>, vouched: bool,
+                  cookie: str, cookie_domain: str, mut via: Vec<str>, mut auth_host: str) -> Vec<u8>
     needs { NativeMail, MailWire, std.sys.Clock } fails { ProviderError } {
     let at: PictureTarget = match picture_admit_for(url, denied, vouched) {
         .Some(first) => first,
         .None => return [],
     }
+    let origin_host: str = at.host.clone()
+    let has_cookie: bool = cookie.len() > 0 && cookie_domain.len() > 0 && pictured_cookie_clean(cookie)
     let by: u64 = wire_deadline(std.sys.Clock.now(), PICTURED_TOTAL_MS)
     for hop in 0..PICTURED_REDIRECTS + 1 {
-        let answer: PicturedAnswer = pictured_ask(at, cap, by)?
+        let send_cookie: str = if has_cookie && pictured_host_in_domain(at.host, cookie_domain) { cookie } else { "" }
+        let answer: PicturedAnswer = try {
+            pictured_ask(at, cap, send_cookie, by)?
+        } catch {
+            ProviderError.Authorization => {
+                auth_host = if hop == 0 { at.host.clone() } else { origin_host.clone() }
+                fail .Authorization
+            }
+            e => fail e
+        }
         match move answer {
             .Picture(bytes) => return bytes,
             .Moved(location) => {
@@ -65,6 +138,10 @@ fn pictured_fetch(url: str, cap: u64, denied: Vec<str>, vouched: bool, mut via: 
                 let next: PictureTarget = match picture_follow_for(at, location, denied, vouched, mut via) {
                     .Some(found) => found,
                     .None => fail .Provider(ProviderFailure.local(.Refused, "pictureRefused")),
+                }
+                if pictured_login_target(next) {
+                    auth_host = origin_host.clone()
+                    fail .Authorization
                 }
                 at = next
             },
@@ -87,7 +164,7 @@ fn pictured_target(target: [u8]) -> bool {
 /// One GET of `at` on a connection of its own, closed before the answer goes back. The host is
 /// put to `wire_host` once more, as `NativeMailWire.open` does for every other connection: the
 /// name dialed, verified and written in `Host` is that one name.
-fn pictured_ask(at: PictureTarget, cap: u64, by: u64) -> PicturedAnswer
+fn pictured_ask(at: PictureTarget, cap: u64, cookie: str, by: u64) -> PicturedAnswer
     needs { NativeMail, MailWire, std.sys.Clock } fails { ProviderError } {
     if !pictured_target(at.target) { fail .Provider(ProviderFailure.local(.Refused, "pictureRefused")) }
     let .Some(host) = wire_host(at.host) else {
@@ -102,7 +179,7 @@ fn pictured_ask(at: PictureTarget, cap: u64, by: u64) -> PicturedAnswer
     if conn == 0 { fail wire_error(wire_fault(status)) }
     defer { MailWire.close(conn) }
 
-    let out: Vec<u8> = []
+    let out: Vec<u8> = Vec.with_capacity(200 + at.target.len() + host.len() + cookie.len())
     out.push_bytes(b"GET ")
     out.push_bytes(at.target)
     out.push_bytes(b" HTTP/1.1\r\nHost: ")
@@ -110,8 +187,17 @@ fn pictured_ask(at: PictureTarget, cap: u64, by: u64) -> PicturedAnswer
     out.push_bytes(b"\r\nUser-Agent: Mozilla/5.0\r\n")
     out.push_bytes(b"Accept: image/png, image/jpeg, image/gif, image/webp\r\n")
     out.push_bytes(b"Accept-Encoding: identity\r\n")
+    if cookie.len() > 0 {
+        out.push_bytes(b"Cookie: ")
+        out.push_bytes(cookie)
+        out.push_bytes(b"\r\n")
+    }
     out.push_bytes(b"Connection: close\r\n\r\n")
-    try { wire_send(conn, out, wire, by)? } catch { f => fail wire_error(f) }
+    if cookie.len() > 0 {
+        try { wire_send_wiped(conn, mut out, wire, by)? } catch { f => fail wire_error(f) }
+    } else {
+        try { wire_send(conn, out, wire, by)? } catch { f => fail wire_error(f) }
+    }
     pictured_read(conn, cap, wire, by)?
 }
 
@@ -215,6 +301,7 @@ fn pictured_read(conn: u64, cap: u64, wire: WireLimits, by: u64) -> PicturedAnsw
         }
         return .Moved(location)
     }
+    if status == 401 || status == 403 { fail .Authorization }
     if status != 200 { fail .Provider(ProviderFailure.reply("picture", "status")) }
     if !pictured_identity(headers) { fail .Provider(ProviderFailure.reply("picture", "encoding")) }
 

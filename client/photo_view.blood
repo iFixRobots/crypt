@@ -32,6 +32,10 @@ fn photo_try(s: Shell, m: Message) -> Act {
     .Photos { step: .Retry { epoch: s.reader.epoch, message: m.id.clone() } }
 }
 
+fn photo_signin(s: Shell, m: Message, host: str, url: str) -> Act {
+    .Photos { step: .SignIn { epoch: s.reader.epoch, message: m.id.clone(), host: host.clone(), url: url.clone() } }
+}
+
 fn photo_always(s: Shell, m: Message, sender: str) -> Act {
     .Photos { step: .Always { epoch: s.reader.epoch, message: m.id.clone(), sender: sender.clone() } }
 }
@@ -53,7 +57,12 @@ fn photo_keys(s: Shell, k: Look, m: Message, room: f32, mut v: ui.View<Act>) {
     let enabled = photo_enabled(m)
     let sender = photo_sender(m)
     let _ = key_button_in(mut v, "once", if enabled { "Hide images" } else { "Show images" }, 28.0, s, k, photo_once(s, m))
-    if photo_retryable(s, m) {
+    if photo_web_signin_supported() && photo_auth_target(s, m) is .Some((auth_host, auth_url)) {
+        let _ = key_button_in(mut v, "signin", "Sign in to ${auth_host}", 28.0, s, k, photo_signin(s, m, auth_host.clone(), auth_url))
+        if room >= 440.0 {
+            line(mut v, "error", "Sign in to view private images.", .Fill, LH_ROW, font(PT_META, ui.FACE_REGULAR), k.faint)
+        }
+    } else if photo_retryable(s, m) {
         let _ = key_button_in(mut v, "retry", "Try again", 28.0, s, k, photo_try(s, m))
         if room >= 378.0 {
             line(mut v, "error", "Some images couldn’t load.", .Fill, LH_ROW, font(PT_META, ui.FACE_REGULAR), k.faint)
@@ -75,6 +84,10 @@ fn photo_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: V
             if !pic_reads(m) || !photo_present(m) { continue }
             let title = if photo_enabled(m) { "Hide images" } else { "Show images" }
             pal_offer(mut table, mut hits, query, title, m.from_address, "", "pictures remote", photo_once(s, m))
+            if photo_web_signin_supported() && photo_auth_target(s, m) is .Some((auth_host, auth_url)) {
+                pal_offer(mut table, mut hits, query, "Sign in to ${auth_host} for images", m.from_address, "", "private images sign in",
+                    photo_signin(s, m, auth_host, auth_url))
+            }
             if photo_retryable(s, m) {
                 pal_offer(mut table, mut hits, query, "Retry loading images", m.from_address, "", "try again", photo_try(s, m))
             }

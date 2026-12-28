@@ -867,6 +867,7 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
             let _ = pump(mut p, mut s, mut w, tx, ro_tx, rx, false)
         }
         if !closing {
+            photo_auth_turn(mut s, sh.host_handle())
             photo_look(mut s, look)
             photo_turn(mut s, fetch)
         }
@@ -1070,6 +1071,11 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
             }
             if e.kind == CONTACTS_EVENT && std.os.macos() {
                 native_contacts_updated(mut s)
+                w.invalidate()
+                continue
+            }
+            if e.kind == WEBAUTH_EVENT {
+                photo_auth_finished(mut s, view_dir, e.a != 0)
                 w.invalidate()
                 continue
             }

@@ -1,0 +1,193 @@
+/// Authenticated private remote image cookies stored solely in Crypt's own OS credential store.
+/// Ordinary public images are always fetched cookieless first; stored cookies are read and attached
+/// only after an origin returns HTTP 401/403 (or redirects to a sign-in gate), and only over
+/// verified TLS 1.2+ to public IPs matching the exact host or saved parent domain.
+namespace crypt
+
+pub const WEBAUTH_EVENT: u32 = 214
+const PHOTO_COOKIE_SERVICE: str = "ly.anoma.inbox.imgcookie"
+const PHOTO_COOKIE_MAX: u64 = 16384
+
+fn photo_cookie_valid(s: str) -> bool {
+    if s.len() == 0 || s.len() > PHOTO_COOKIE_MAX { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 32 || c >= 127 { return false }
+    }
+    true
+}
+
+fn photo_two_label_tld(second: str, first: str) -> bool {
+    let pair = "${second}.${first}"
+    pair == "co.uk" || pair == "org.uk" || pair == "ac.uk" || pair == "gov.uk"
+        || pair == "com.au" || pair == "net.au" || pair == "org.au"
+        || pair == "co.nz" || pair == "co.jp" || pair == "ne.jp" || pair == "or.jp"
+        || pair == "com.br" || pair == "com.mx" || pair == "co.in"
+        || pair == "com.sg" || pair == "com.hk" || pair == "com.tw"
+        || pair == "co.kr" || pair == "co.za" || pair == "co.il"
+}
+
+/// Parent registrable domain for shared cookie scope (e.g. `beeperp2.wordpress.com` -> `wordpress.com`),
+/// or `""` when `host` is already at the registrable root.
+pub fn photo_cookie_parent(raw_host: str) -> str {
+    let h = std.text.ascii_lower_str(raw_host.trim().clone())
+    while h.ends_with(".") { h = h[0..h.len() - 1].clone() }
+    let parts: Vec<str> = []
+    for seg in h.split(".") {
+        if seg.len() == 0 { return "" }
+        parts.push(seg.clone())
+    }
+    let n = parts.len()
+    if n <= 2 { return "" }
+    if photo_two_label_tld(parts[n - 2], parts[n - 1]) {
+        if n <= 3 { return "" }
+        return "${parts[n - 3]}.${parts[n - 2]}.${parts[n - 1]}"
+    }
+    "${parts[n - 2]}.${parts[n - 1]}"
+}
+
+priv fn photo_kc_read(profile_dir: str, domain: str) -> str needs { NativeKeychain } {
+    if domain == "" || domain.len() > 253 { return "" }
+    let buf = std.buf.filled<u8>(PHOTO_COOKIE_MAX, 0)
+    let st: u32 = 0
+    let got = {
+        let target = std.buf.slice_mut<u8>(mut buf, 0, PHOTO_COOKIE_MAX)
+        NativeKeychain.get(profile_dir, PHOTO_COOKIE_SERVICE, domain, 0, mut target, mut st)
+    }
+    let out = if st == 0 && got > 0 && got <= PHOTO_COOKIE_MAX {
+        let view = buf.view_of()
+        let text = std.text.from_utf8_slice(view[0..got]) ?? ""
+        if photo_cookie_valid(text) { text } else { "" }
+    } else { "" }
+    for i in 0..PHOTO_COOKIE_MAX { buf.set(i, 0u8) }
+    out
+}
+
+/// Silently load a saved image cookie for `host` (exact host first, then shared parent domain).
+/// Returns `(cookie_header, scope_domain)`.
+pub fn photo_cookie_load(profile_dir: str, raw_host: str) -> (str, str) needs { NativeKeychain } {
+    let host = std.text.ascii_lower_str(raw_host.trim().clone())
+    if host == "" { return ("", "") }
+    let exact = photo_kc_read(profile_dir, host)
+    if exact.len() > 0 { return (exact, host) }
+    let parent = photo_cookie_parent(host)
+    if parent != "" {
+        let shared = photo_kc_read(profile_dir, parent)
+        if shared.len() > 0 { return (shared, parent) }
+    }
+    ("", "")
+}
+
+/// Save captured cookies (`<host_cookie>\n<parent_cookie>`) into Crypt's own Keychain.
+/// Returns `true` if at least one cookie entry was saved.
+pub fn photo_cookie_save(profile_dir: str, raw_host: str, payload: str) -> bool needs { NativeKeychain } {
+    let host = std.text.ascii_lower_str(raw_host.trim().clone())
+    if host == "" || host.len() > 253 { return false }
+    let nl = std.text.find_byte_in(payload, 0, payload.len(), '\n')
+    let host_cookie = payload[0..nl].trim().clone()
+    let parent_cookie = if nl + 1 < payload.len() { payload[nl + 1..payload.len()].trim().clone() } else { "" }
+    let saved = false
+    if photo_cookie_valid(host_cookie) {
+        if NativeKeychain.put(profile_dir, PHOTO_COOKIE_SERVICE, host, host_cookie) == 0 {
+            saved = true
+        }
+    }
+    let parent = photo_cookie_parent(host)
+    if parent != "" && photo_cookie_valid(parent_cookie) {
+        if NativeKeychain.put(profile_dir, PHOTO_COOKIE_SERVICE, parent, parent_cookie) == 0 {
+            saved = true
+        }
+    }
+    saved
+}
+
+priv fn photo_pct_encode(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity(s.len() * 2)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.' || c == '~'
+        if safe {
+            out.push(c)
+        } else {
+            out.push('%')
+            out.push(std.enc.hex_digit_upper(c.to_u64() >> 4))
+            out.push(std.enc.hex_digit_upper(c.to_u64() & 15))
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Starting URL for the native sign-in sheet: goes straight to WordPress.com login with redirect
+/// for private `*.wordpress.com` P2 media, and opens the target image URL directly for other hosts.
+pub fn photo_signin_start_url(target_url: str, host: str) -> str {
+    if photo_cookie_parent(host) == "wordpress.com" || host.eq_ignore_ascii_case("wordpress.com") {
+        return "https://wordpress.com/log-in?redirect_to=${photo_pct_encode(target_url)}"
+    }
+    target_url.clone()
+}
+
+pub fn photo_web_signin_supported() -> bool { std.os.macos() || std.os.windows() }
+
+/// Starts the native sign-in window on the UI thread when requested by `photo_step(.SignIn)`.
+pub fn photo_auth_turn(mut s: Shell, host_handle: u64) needs { NativeDesktop } {
+    if !s.photos.auth_start_next { return }
+    s.photos.auth_start_next = false
+    if !photo_web_signin_supported() {
+        s.photos.auth_active = false
+        s.say("In-app image sign-in is not supported on this platform.", .Quiet, "", .Nothing, 4000)
+        return
+    }
+    let url = s.photos.auth_url.clone()
+    let host = s.photos.auth_host.clone()
+    if provider.picture_admit(url) is .None {
+        s.photos.auth_active = false
+        return
+    }
+    let start_url = photo_signin_start_url(url, host)
+    let parent = photo_cookie_parent(host)
+    let opened = NativeDesktop.web_auth_open(host_handle, WEBAUTH_EVENT.to_u64(), start_url, url, parent)
+    if opened == 0 {
+        s.photos.auth_active = false
+        s.say("Could not open sign-in window.", .Warn, "", .Nothing, 4000)
+    }
+}
+
+/// Handles `WEBAUTH_EVENT` once the native sign-in window captures cookies or closes.
+pub fn photo_auth_finished(mut s: Shell, profile_dir: str, ok: bool) needs { NativeDesktop, NativeKeychain } {
+    let host = s.photos.auth_host.clone()
+    let epoch = s.photos.auth_epoch
+    let message = s.photos.auth_message.clone()
+    s.photos.auth_active = false
+    s.photos.auth_start_next = false
+    if !ok || host == "" { return }
+
+    let cap: u64 = PHOTO_COOKIE_MAX * 2 + 4
+    let buf = std.buf.filled<u8>(cap, 0)
+    let got = {
+        let target = std.buf.slice_mut<u8>(mut buf, 0, cap)
+        NativeDesktop.web_auth_take(mut target)
+    }
+    let payload = if got > 0 && got <= cap {
+        let view = buf.view_of()
+        std.text.from_utf8_slice(view[0..got]) ?? ""
+    } else { "" }
+    for i in 0..cap { buf.set(i, 0u8) }
+    if payload == "" { return }
+
+    let saved = photo_cookie_save(profile_dir, host, payload)
+    if !saved {
+        s.say("Could not save sign-in for ${host}.", .Warn, "", .Nothing, 4000)
+        return
+    }
+    s.photos.checked = 0
+    if s.reader.open && s.reader.epoch == epoch {
+        let msgs: Vec<str> = []
+        if message != "" { msgs.push(message.clone()) }
+        for pic in s.pictures.items {
+            if pic.auth_host != "" && !msgs.contains(pic.message) { msgs.push(pic.message.clone()) }
+        }
+        for mid in msgs { photo_retry(mut s, epoch, mid) }
+    }
+    s.say("Signed in to ${host}", .Quiet, "", .Nothing, 3500)
+}

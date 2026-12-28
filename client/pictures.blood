@@ -60,6 +60,7 @@ pub struct Picture {
     message: str
     cid: str
     url: str = ""
+    auth_host: str = ""
     version: u64 = 0
     cached_only: bool = false
     state: PicState = PicState.Refused

@@ -90,8 +90,30 @@ try {
         (Join-Path $sqliteDir 'sqlite3.c') -o (Join-Path $objDir 'sqlite3.obj')
     if ($LASTEXITCODE -ne 0) { throw "clang failed on sqlite3.c ($LASTEXITCODE)" }
 
+    # Download pinned Microsoft.Web.WebView2 SDK (header + static loader lib, zero extra runtime DLLs).
+    $wv2Ver = '1.0.2903.40'
+    $wv2Sha = 'ef128016dd1e51c59178c827ed5b8aa3322c57afa8675d930f8109505542ad74'
+    $wv2Zip = Join-Path $objDir "Microsoft.Web.WebView2.$wv2Ver.zip"
+    Write-Host "Downloading Microsoft.Web.WebView2 $wv2Ver..."
+    & curl.exe --proto '=https' -fsSL --retry 3 --retry-delay 5 --connect-timeout 15 --max-time 180 `
+        -o $wv2Zip "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/$wv2Ver"
+    if ($LASTEXITCODE -ne 0) { throw "curl failed downloading WebView2 SDK ($LASTEXITCODE)" }
+    $gotWv2Sha = (Get-FileHash -LiteralPath $wv2Zip -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($gotWv2Sha -ne $wv2Sha) { throw "WebView2 SDK SHA-256 mismatch: got $gotWv2Sha, expected $wv2Sha" }
+    $wv2Dir = Join-Path $objDir 'webview2'
+    Expand-Archive -LiteralPath $wv2Zip -DestinationPath $wv2Dir -Force
+    $wv2Inc = Join-Path $wv2Dir 'build\native\include'
+    $wv2Lib = Join-Path $wv2Dir 'build\native\x64\WebView2LoaderStatic.lib'
+    if (-not (Test-Path -LiteralPath (Join-Path $wv2Inc 'WebView2.h') -PathType Leaf)) {
+        throw "Extracted WebView2 SDK missing WebView2.h under $wv2Inc"
+    }
+    if (-not (Test-Path -LiteralPath $wv2Lib -PathType Leaf)) {
+        throw "Extracted WebView2 SDK missing WebView2LoaderStatic.lib under $wv2Lib"
+    }
+
     $incFlags = @(
         ('-I' + $sqliteDir),
+        ('-I' + $wv2Inc),
         ('-I' + (Join-Path $IrDir 'native\p0001')),
         ('-I' + (Join-Path $IrDir 'native\p0001\win')),
         ('-I' + (Join-Path $IrDir 'native\p0001\mac')),
@@ -126,10 +148,11 @@ try {
     [IO.File]::WriteAllText($rsp, (($rspLines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
 
     $winLibs = @(
+        $wv2Lib,
         'kernel32.lib', 'synchronization.lib', 'bcrypt.lib', 'ws2_32.lib', 'secur32.lib',
         'comdlg32.lib', 'shell32.lib', 'user32.lib', 'gdi32.lib', 'ole32.lib', 'oleaut32.lib',
         'advapi32.lib', 'd3d12.lib', 'dxgi.lib', 'dwrite.lib', 'dcomp.lib', 'dwmapi.lib',
-        'imm32.lib', 'dxguid.lib',
+        'imm32.lib', 'dxguid.lib', 'uuid.lib', 'version.lib', 'shlwapi.lib',
         'legacy_stdio_definitions.lib', 'msvcrt.lib', 'ucrt.lib', 'vcruntime.lib'
     )
 

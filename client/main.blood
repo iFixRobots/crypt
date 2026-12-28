@@ -118,7 +118,8 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
         }
         let pictures = fork {
             if ui_mode {
-                provide { provider.NativeMailWire } { photo_worker(photos, delivered, host, cache) }
+                let pdir = if mail_path != "" { kc_profile_dir(mail_path) } else { "" }
+                provide { provider.NativeMailWire } { photo_worker(photos, delivered, host, cache, pdir) }
             }
         }
         let looker = fork {

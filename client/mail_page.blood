@@ -703,6 +703,10 @@ fn mp_pictures(doc: paper.Document, mut p: MailPage) {
         p.made.page.images[i].tex = im.tex
         p.made.page.images[i].plate = im.plate
         p.made.page.images[i].reserve = im.reserve
+        if im.tex == 0 && im.alt != p.made.page.images[i].alt {
+            p.made.page.images[i].alt = im.alt.clone()
+            p.whole = true
+        }
         if im.px_w == 0 || im.px_h == 0 { continue }
         p.made.page.images[i].px_w = im.px_w
         p.made.page.images[i].px_h = im.px_h

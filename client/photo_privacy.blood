@@ -20,10 +20,17 @@ pub struct Photos {
     pending: bool = false
     senders: Vec<str> = []
     failed: bool = false
+    auth_active: bool = false
+    auth_start_next: bool = false
+    auth_epoch: u64 = 0
+    auth_message: str = ""
+    auth_host: str = ""
+    auth_url: str = ""
 }
 
 pub enum PhotoStep {
     Retry { epoch: u64, message: str }
+    SignIn { epoch: u64, message: str, host: str, url: str }
     Once { epoch: u64, message: str, show: bool }
     Always { epoch: u64, message: str, sender: str }
     Auto { on: bool }
@@ -138,6 +145,20 @@ fn photo_step(mut s: Shell, step: PhotoStep) {
     if !s.photos.local || s.photos.pending { return }
     match step {
         .Retry { epoch, message } => photo_retry(mut s, epoch, message)
+        .SignIn { epoch, message, host, url } => {
+            if photo_target(s, epoch, message) is .None { return }
+            if s.dir.network == "Offline" || s.photos.route == "Offline" {
+                s.say("You’re offline.", .Quiet, "", .Nothing, 3000)
+                return
+            }
+            if host == "" || url == "" { return }
+            s.photos.auth_active = true
+            s.photos.auth_start_next = true
+            s.photos.auth_epoch = epoch
+            s.photos.auth_message = message.clone()
+            s.photos.auth_host = host.clone()
+            s.photos.auth_url = url.clone()
+        }
         .Once { epoch, message, show } => {
             let .Some(i) = photo_target(s, epoch, message) else { return }
             if show && (s.dir.network == "Offline" || s.photos.route == "Offline") {
@@ -178,6 +199,18 @@ fn photo_step(mut s: Shell, step: PhotoStep) {
     }
 }
 
+/// The first auth-gated host and URL in `m` that returned HTTP 401/403, if any.
+fn photo_auth_target(s: Shell, m: Message) -> Option<(str, str)> {
+    if !photo_enabled(m) || m.image_bytes >= PHOTO_MAX_BYTES || s.pictures.epoch != s.reader.epoch { return .None }
+    for pic in s.pictures.items {
+        if pic.message == m.id && pic.url != "" && pic.auth_host != "" && !pic.cached_only &&
+            pic.state == PicState.Refused && pic.face.w == 0 {
+            return .Some((pic.auth_host.clone(), pic.url.clone()))
+        }
+    }
+    .None
+}
+
 /// A transfer that returned no usable picture can be retried explicitly.
 /// Textures already shown, and the bytes used against this opening's limit,
 /// stay put. A paint or resize never retries failed downloads.
@@ -197,6 +230,12 @@ fn photo_retry(mut s: Shell, epoch: u64, message: str) {
         i -= 1
         let pic = s.pictures.items[i]
         if pic.message == message && pic.url != "" && !pic.cached_only && pic.state == PicState.Refused && pic.face.w == 0 {
+            if pic.auth_host != "" {
+                let label = "Sign in to ${pic.auth_host}"
+                for img in mut s.reader.messages[at].doc.images {
+                    if img.src == pic.url && img.alt == label { img.alt = "" }
+                }
+            }
             let _ = try s.pictures.items.remove(i)
         }
     }

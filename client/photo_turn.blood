@@ -79,14 +79,17 @@ fn photo_reply(mut s: Shell, move back: PhotoReply) {
     let .Some(i) = photo_target(s, job.epoch, job.message) else { return }
     let m = s.reader.messages[i]
     if job.version != m.image_version || !photo_enabled(m) || !photo_in_text(m, job.src) || photo_find(s.pictures, m.id, job.src) is .Some(_) { return }
-    let item = Picture { message: job.message.clone(), cid: "", version: job.version, url: job.src.clone(), cached_only: job.cached_only }
+    let item = Picture { message: job.message.clone(), cid: "", version: job.version, url: job.src.clone(), auth_host: back.auth_host.clone(), cached_only: job.cached_only }
     // One set twice is decoded for the wider of the two, or as it comes when either says no size.
     let met = false
-    for img in m.doc.images {
+    for img in mut s.reader.messages[i].doc.images {
         if !(img.src == job.src && img.shown && img.reserve && !img.tracker) { continue }
         if !met || img.w == 0 || (item.box_w != 0 && img.w > item.box_w) {
             item.box_w = img.w
             item.box_h = img.h
+        }
+        if back.auth_host != "" && img.alt == "" {
+            img.alt = "Sign in to ${back.auth_host}"
         }
         met = true
     }

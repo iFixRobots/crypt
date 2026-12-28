@@ -32,6 +32,7 @@ pub struct PhotoReply {
     /// Its size the way it stands.
     stands: (u32, u32)
     bytes: Vec<u8>
+    auth_host: str = ""
 }
 
 /// What a page asks before it is laid out for the first time: how large the pictures `names` are.
@@ -69,8 +70,8 @@ fn photo_stands(info: letter.PicFace, body: [u8]) -> (u32, u32) {
     if page.picture_turn(body) >= 5 { (info.h, info.w) } else { (info.w, info.h) }
 }
 
-fn photo_read(path: str, live: bool, move job: PhotoJob) -> PhotoReply
-    needs { provider.MailWire, provider.NativeMail, std.sys.Clock, std.sys.Fs, sqlite.SqliteSys } {
+fn photo_read(path: str, profile_dir: str, live: bool, move job: PhotoJob) -> PhotoReply
+    needs { provider.MailWire, provider.NativeMail, NativeKeychain, std.sys.Clock, std.sys.Fs, sqlite.SqliteSys } {
     if job.notes.len() > 0 {
         if live { let _ = try photo_store(path, "", [], job.notes) }
         return PhotoReply { job: move job, size: 0, face: .None, stands: (0, 0), bytes: [] }
@@ -85,13 +86,34 @@ fn photo_read(path: str, live: bool, move job: PhotoJob) -> PhotoReply
         } }
     }
     let face = photo_face(body, job.room)
+    let auth_host = ""
     // Captures read previously authorized data only. This second check
     // belongs to the owner of the network capability.
     if face is .None && allowed && body.len() <= job.room && live && !job.cached_only {
         let via: Vec<str> = []
-        body = provider.fetch_picture(job.src, job.room, job.denied, job.vouched, mut via)
+        match provider.fetch_picture_auth(job.src, job.room, job.denied, job.vouched, "", "", mut via) {
+            .Picture { bytes } => body = move bytes
+            .AuthRequired { host } => {
+                let (cookie, domain) = photo_cookie_load(profile_dir, host)
+                if cookie.len() > 0 {
+                    let via_auth: Vec<str> = []
+                    match provider.fetch_picture_auth(job.src, job.room, job.denied, job.vouched, cookie, domain, mut via_auth) {
+                        .Picture { bytes } => {
+                            body = move bytes
+                            via = move via_auth
+                        }
+                        .AuthRequired { host: h2 } => auth_host = h2
+                        .Failed => auth_host = host
+                    }
+                } else {
+                    auth_host = host
+                }
+            }
+            .Failed => ()
+        }
         face = photo_face(body, job.room)
         if face is .Some(info) {
+            auth_host = ""
             let (w, h) = photo_stands(info, body)
             let key = photo_digest(job.account, job.message, job.src, [])
             let notes: Vec<PhotoNote> = [PhotoNote { key: key.clone(), w, h, via: photo_via(via) }, PhotoNote { key: photo_size_key(job.src), w, h }]
@@ -101,16 +123,16 @@ fn photo_read(path: str, live: bool, move job: PhotoJob) -> PhotoReply
     let size = body.len()
     let stands: (u32, u32) = if face is .Some(info) { photo_stands(info, body) } else { (0, 0) }
     if job.warm || face is .None { body = [] }
-    PhotoReply { job: move job, size, face, stands, bytes: move body }
+    PhotoReply { job: move job, size, face, stands, bytes: move body, auth_host }
 }
 
-fn photo_worker(rx: std.sync.Channel<PhotoJob>, tx: std.sync.Sink<PhotoReply>, host: u64, path: str)
-    needs { provider.MailWire, provider.NativeMail, std.sys.Clock, sqlite.SqliteSys, std.sys.Fs, MailWake } {
+fn photo_worker(rx: std.sync.Channel<PhotoJob>, tx: std.sync.Sink<PhotoReply>, host: u64, path: str, profile_dir: str)
+    needs { provider.MailWire, provider.NativeMail, NativeKeychain, std.sys.Clock, sqlite.SqliteSys, std.sys.Fs, MailWake } {
     if path == "" { return }
     photo_heal(path)
     loop {
         let job = try { rx.recv()? } catch { std.sync.ChannelClosed {} => break }
-        let result = photo_read(path, host != 0, move job)
+        let result = photo_read(path, profile_dir, host != 0, move job)
         if tx.send(move result) is .Err(_) { break }
         if host != 0 { let _ = MailWake.post(host, ui.engine.EV_TICK.to_u64(), 0, 0, 0) }
     }
