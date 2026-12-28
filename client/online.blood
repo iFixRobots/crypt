@@ -298,6 +298,7 @@ fn read_folder(mut db: sqlite.Db, sessions: Vec<SignIn>, account: str, name: str
             register_login(mut db, sign, false)?
             let login = sign.clone()
             login.folder = name.clone()
+            if login.page_limit != 0 && login.item_limit == 0 { login.item_limit = AUTOSYNC_PULL_ITEMS }
             let server = provider.MailServer { host: login.host.clone(), port: login.port }
             let auth = login_auth(login.username, login.secret, login.oauth)
             let link = provider.imap_open(server, auth, provider.WireLimits {}, provider.ImapLimits {})?
@@ -305,6 +306,90 @@ fn read_folder(mut db: sqlite.Db, sessions: Vec<SignIn>, account: str, name: str
             let result = Transfer {}
             pull_imap(mut db, mut link, login, mut result)?
             return "{\"ok\":\"Configured\"}"
+        }
+        "{\"err\":\"AuthRequired\"}"
+    } catch {
+        sqlite.SqliteError { .. } => "{\"err\":\"Storage\"}"
+        post.Fault { .. } => "{\"err\":\"Stale\"}"
+        provider.ProviderError.Gone => "{\"err\":\"Stale\"}"
+        provider.ProviderError.Authorization => "{\"err\":\"AuthRequired\"}"
+        provider.ProviderError.Tls => "{\"err\":\"Certificate\"}"
+        _ => "{\"err\":\"Offline\"}"
+    }
+}
+
+/// Open a preemptible non-inbox IMAP folder pull so large folders fetch newest-first in chunks
+/// between UI commands and other accounts' inbox syncs instead of blocking the worker thread.
+fn open_folder_read(mut db: sqlite.Db, sessions: Vec<SignIn>, account: str, name: str,
+                    retries: u64, mut folder_pull: ActiveFolder, mut pending: Vec<PendingFolder>) -> str
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } {
+    try {
+        let path = post.path_state(db)
+        if path.offline() { return "{\"err\":\"Offline\"}" }
+        if path.limited() { return "{\"err\":\"Limited\"}" }
+        if post.remote_gate(mut db, account)? != post.RemoteKind.Imap { fail post.invalid() }
+        if name == "" || !post.has_row(mut db, "SELECT 1 FROM places WHERE account=?1 AND key=?2
+                AND remote=?3 AND role<>'inbox'", [.Text(account.clone()), .Text(post.sha256_hex(name)), .Text(name.clone())])? {
+            fail post.stale()
+        }
+        for sign in sessions {
+            if sign.account != account || sign.kind != "imap" { continue }
+            if active_folder_matches(folder_pull, account, name, wall_ms()) {
+                let _ = active_folder_flush_open(mut db, mut folder_pull)?
+                return "{\"ok\":\"Checking\"}"
+            }
+            if active_folder_target(folder_pull) is .Some(prev) {
+                if prev.account != account || prev.folder != name {
+                    folder_queue_push(mut pending, prev.account, prev.folder, prev.retries)
+                }
+            }
+            active_folder_flush_and_drop(mut db, mut folder_pull)
+            register_login(mut db, sign, false)?
+            let server = provider.MailServer { host: sign.host.clone(), port: sign.port }
+            let auth = login_auth(sign.username, sign.secret, sign.oauth)
+            let link = provider.imap_open(server, auth, autosync_wire_limits(), provider.ImapLimits {})?
+            errdefer provider.ImapLink.close(move link)
+            let result = Transfer {}
+            let places: Vec<post.Place> = []
+            let selected = ""
+            let remote = ""
+            for folder in link.folders() {
+                if !provider.imap_folder_selectable(folder) { continue }
+                let role = folder_role(folder)
+                let key = if role is .Inbox { "INBOX" } else { post.sha256_hex(folder.name) }
+                if !(role is .Inbox) && folder.name == name { selected = key.clone(); remote = folder.name.clone() }
+                places.push(post.Place { key, remote: folder.name.clone(), name: folder.name.clone(), role, delimiter: .Some(folder.delimiter.clone()) })
+            }
+            if selected == "" { fail provider.ProviderError.Gone }
+            result.labels = post.sync_places(mut db, account, places, false, wall_ms())?
+            let progress = post.sync_progress(mut db, account, selected)?
+            let known: Vec<provider.ImapSeen> = []
+            for row in post.sync_known(mut db, account, selected)? {
+                known.push(provider.ImapSeen { uid: row.uid, unread: row.unread, starred: row.starred })
+            }
+            for key in post.unreadable_known(mut db, account, selected)? {
+                if provider.imap_key_parts(key) is .Some(part) && part.validity == progress.validity && part.mailbox_key == selected {
+                    known.push(provider.ImapSeen { uid: part.uid, unread: false, starred: false })
+                }
+            }
+            let pulled = link.sync(remote, selected, imap_resume(progress), known)?
+            if pulled.validity == 0 { fail provider.ProviderError.Protocol }
+            let place = provider.ImapPlace { key: selected.clone(), mailbox: remote, validity: pulled.validity }
+            let batch = post.SyncBatch { account: account.clone(), place: selected, validity: pulled.validity, reset: pulled.reset }
+            let revisit: Vec<str> = if pulled.reset { [] } else { post.unreadable_due(mut db, account, place.key, wall_ms(), false)? }
+            let end = pull_end(pulled.page.end)
+            if pulled.page.changes.len() == 0 && revisit.len() == 0 {
+                batch.end = move end
+                pull_items(mut db, batch, mut result)?
+                provider.ImapLink.close(move link)
+                return "{\"ok\":\"Configured\"}"
+            }
+            let changes = pull_imap_newest_first(pulled.page.changes)
+            active_folder_replace(mut folder_pull, ActiveFolder.Imap {
+                account: account.clone(), folder: name.clone(), link, place, reset: pulled.reset,
+                batch, size: 0, changes, idx: 0, revisit, ridx: 0, end, result, listed_ms: wall_ms(), retries,
+            })
+            return "{\"ok\":\"Checking\"}"
         }
         "{\"err\":\"AuthRequired\"}"
     } catch {

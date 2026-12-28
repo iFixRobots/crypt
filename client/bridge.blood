@@ -432,6 +432,9 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
     defer active_pull_flush_close(mut db, move active)
     let parked = ParkedPulls.none()
     defer parked_pulls_close(move parked)
+    let folder_pull = ActiveFolder.None
+    defer active_folder_flush_close(mut db, move folder_pull)
+    let pending_folders: Vec<PendingFolder> = []
     let pending_initial: Vec<str> = []
     let init_retry_after: u64 = 0
     loop {
@@ -546,6 +549,44 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                 }
             }
         }
+        if active is .None && !(folder_pull is .None) && rx.len() == 0 && !rx.is_closed() {
+            let f_now = wall_ms()
+            let _ = idle_drain(idle_ev, mut sched, f_now)
+            let f_target = active_folder_target(folder_pull)
+            let f_step = try { active_folder_step(mut db, mut folder_pull, f_now, rx)? } catch {
+                err => {
+                    if !bridge_is_busy(err.kind) { fail err }
+                    active_folder_flush_and_drop(mut db, mut folder_pull)
+                    PullStep { done: true }
+                }
+            }
+            if f_step.relist {
+                if f_target is .Some(ft) && ft.retries < FOLDER_RELIST_MAX {
+                    folder_queue_push(mut pending_folders, ft.account, ft.folder, ft.retries + 1)
+                }
+            }
+            if f_step.committed {
+                svc_rev = try { post.revision(mut db)? } catch { err => if bridge_is_busy(err.kind) { svc_rev } else { fail err } }
+                if host != 0 && !emit_mail(tx, host, .Notice { frame: "{\"type\":\"refresh_required\"}" }) { break }
+            }
+            continue
+        }
+        if active is .None && folder_pull is .None && pending_folders.len() > 0 && rx.len() == 0 && !rx.is_closed() {
+            let p_path = post.path_state(db)
+            if p_path.offline() || p_path.limited() {
+                pending_folders.clear()
+            } else {
+                let next_f = pending_folders.remove(0) ?? PendingFolder { account: "", folder: "" }
+                if next_f.account != "" && next_f.folder != "" {
+                    let res = open_folder_read(mut db, logins, next_f.account, next_f.folder, next_f.retries, mut folder_pull, mut pending_folders)
+                    if res == "{\"ok\":\"Configured\"}" {
+                        svc_rev = try { post.revision(mut db)? } catch { err => if bridge_is_busy(err.kind) { svc_rev } else { fail err } }
+                        if host != 0 && !emit_mail(tx, host, .Notice { frame: "{\"type\":\"refresh_required\"}" }) { break }
+                    }
+                    continue
+                }
+            }
+        }
         let work = try { rx.recv()? } catch { std.sync.ChannelClosed {} => break }
         if active_pull_conflicts(active, parked, work) {
             let pa = active_pull_account(active)
@@ -557,6 +598,11 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
             active_pull_unpark(mut parked)
             svc_rev = try { post.revision(mut db)? } catch { err => if bridge_is_busy(err.kind) { svc_rev } else { fail err } }
         }
+        if active_folder_conflicts(folder_pull, work) {
+            active_folder_flush_and_drop(mut db, mut folder_pull)
+            svc_rev = try { post.revision(mut db)? } catch { err => if bridge_is_busy(err.kind) { svc_rev } else { fail err } }
+        }
+        folder_queue_prune(mut pending_folders, work)
         let _ = idle_drain(idle_ev, mut sched, wall_ms())
         try { advance_mail(mut db, mut age, due)? } catch {
             err => if !bridge_is_busy(err.kind) { fail err }
@@ -570,9 +616,11 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
         if !keep_going { return }
         let after_live: u64 = 0
         for l in logins { if l.secret != "" { after_live += 1 } }
-        if (logins.len() != before_logins || after_live < before_live) && (!(active is .None) || !parked.empty()) {
+        if (logins.len() != before_logins || after_live < before_live) && (!(active is .None) || !parked.empty() || !(folder_pull is .None) || pending_folders.len() > 0) {
             active_pull_flush_and_drop(mut db, mut active)
             active_pull_unpark(mut parked)
+            active_folder_flush_and_drop(mut db, mut folder_pull)
+            pending_folders.clear()
             svc_rev = try { post.revision(mut db)? } catch { err => if bridge_is_busy(err.kind) { svc_rev } else { fail err } }
         }
         let online_now = !post.path_state(db).offline()
@@ -613,6 +661,15 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                         sched.pending_wake = 0
                     }
                     try {
+                        if active_folder_target(folder_pull) is .Some(ft) {
+                            let now_chk = wall_ms()
+                            let cutoff = if now_chk > AUTOSYNC_UNDO_GRACE_MS { now_chk - AUTOSYNC_UNDO_GRACE_MS } else { 1u64 }
+                            let (ripe_n, _) = post.intents_ripe_summary(mut db, ft.account, cutoff, 1)?
+                            if ripe_n > 0 {
+                                active_folder_flush_and_drop(mut db, mut folder_pull)
+                                folder_queue_push(mut pending_folders, ft.account, ft.folder, ft.retries)
+                            }
+                        }
                         autosync_turn_json(autosync_tick_interactive(mut db, mut logins, mut sched, profile_dir, wall_ms(), mut active, mut parked, rx)?)
                     } catch {
                         err => {
@@ -634,10 +691,10 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                 continue
             }
             .FolderRead { account, folder } => if demo { "{\"err\":\"Invalid\"}" } else {
-                let answer = read_folder(mut db, logins, account, folder)
+                let answer = open_folder_read(mut db, logins, account, folder, 0, mut folder_pull, mut pending_folders)
                 if online_now && profile_dir != "" && kc_is_auth_error(answer) &&
                     kc_refresh_account(mut db, profile_dir, mut logins, account, true) {
-                    read_folder(mut db, logins, account, folder)
+                    open_folder_read(mut db, logins, account, folder, 0, mut folder_pull, mut pending_folders)
                 } else { answer }
             }
             .UploadDraft { account, id, revision } => if demo { "{\"err\":\"Invalid\"}" } else {

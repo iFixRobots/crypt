@@ -11,7 +11,17 @@ pub struct PullStep {
     done: bool = false
     /// The pull in `active` gives up its turn, not its connection.
     parked: bool = false
+    /// An incomplete folder pull dropped its stale/dead connection and should relist.
+    relist: bool = false
 }
+
+pub struct PendingFolder {
+    account: str
+    folder: str
+    retries: u64 = 0
+}
+
+pub const FOLDER_RELIST_MAX: u64 = 3
 
 pub enum ActivePull {
     None
@@ -48,6 +58,314 @@ pub enum ActivePull {
         result: Transfer
         fetched: u64
         has_more: bool
+    }
+}
+
+pub enum ActiveFolder {
+    None
+    Imap {
+        account: str
+        folder: str
+        link: provider.ImapLink
+        place: provider.ImapPlace
+        reset: bool
+        batch: post.SyncBatch
+        size: u64
+        changes: Vec<provider.Change>
+        idx: u64
+        revisit: Vec<str>
+        ridx: u64
+        end: post.SyncEnd
+        result: Transfer
+        listed_ms: u64
+        retries: u64 = 0
+    }
+}
+
+pub fn active_folder_account(folder_pull: ActiveFolder) -> str {
+    match folder_pull {
+        .Imap { account, .. } => account.clone()
+        .None => ""
+    }
+}
+
+pub fn active_folder_target(folder_pull: ActiveFolder) -> Option<PendingFolder> {
+    match folder_pull {
+        .Imap { account, folder, retries, .. } => .Some(PendingFolder { account: account.clone(), folder: folder.clone(), retries })
+        .None => .None
+    }
+}
+
+pub fn folder_queue_push(mut queue: Vec<PendingFolder>, account: str, folder: str, retries: u64) {
+    if account == "" || folder == "" || retries > FOLDER_RELIST_MAX || queue.len() >= LOGIN_LIMIT { return }
+    for item in queue {
+        if item.account == account && item.folder == folder { return }
+    }
+    queue.push(PendingFolder { account: account.clone(), folder: folder.clone(), retries })
+}
+
+pub fn folder_queue_prune(mut queue: Vec<PendingFolder>, work: Work) {
+    if queue.len() == 0 { return }
+    let i: u64 = 0
+    while i < queue.len() {
+        let acct = queue[i].account.clone()
+        let drop = match work {
+            .SignInImap { .. } | .SignInGoogle { .. } | .SignInMicrosoft { .. }
+            | .MailboxChanges { .. } | .Import { .. } => true
+            .Command { json } => folder_command_conflicts(acct, json)
+            .ServiceAsk { ask } => ask.resume != 0 || folder_command_conflicts(acct, ask.command)
+            _ => false
+        }
+        if drop { let _ = try queue.remove(i) } else { i += 1 }
+    }
+}
+
+pub fn active_folder_close(move cur: ActiveFolder) needs { provider.MailWire, std.sys.Clock } {
+    match move cur {
+        .None => ()
+        .Imap { link, .. } => provider.ImapLink.close(move link)
+    }
+}
+
+pub fn active_folder_replace(mut folder_pull: ActiveFolder, move next: ActiveFolder) needs { provider.MailWire, std.sys.Clock } {
+    std.mem.swap(mut next, mut folder_pull)
+    active_folder_close(move next)
+}
+
+pub fn active_folder_flush_close(mut db: sqlite.Db, move cur: ActiveFolder)
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } {
+    match move cur {
+        .None => ()
+        .Imap { link, batch, result, .. } => {
+            if batch.items.len() > 0 {
+                let _ = try { let _ = pull_items(mut db, batch, mut result)?; () } catch { _ => () }
+            }
+            provider.ImapLink.close(move link)
+        }
+    }
+}
+
+pub fn active_folder_flush_and_drop(mut db: sqlite.Db, mut folder_pull: ActiveFolder)
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } {
+    let cur = ActiveFolder.None
+    std.mem.swap(mut cur, mut folder_pull)
+    active_folder_flush_close(mut db, move cur)
+}
+
+priv fn folder_command_global_conflicts(name: str) -> bool {
+    name == "NetworkChanged" || name == "RequestKeychainAccess" || name == "AdoptClientNow" || name == "RunSendCheck"
+}
+
+priv fn folder_command_account_conflicts(name: str) -> bool {
+    name == "Remove" || name == "DisableGoogleWrites" || name == "SignOut"
+        || name == "SetMailboxRole" || name == "CheckNow" || name == "CheckNew"
+        || name == "Sync" || name == "SyncPages" || name == "RetryUnreadable"
+}
+
+priv fn folder_command_conflicts(account: str, command: str) -> bool {
+    let parsed = json_value(command)
+    let (name, target) = match parsed {
+        .Str { value } => (value.clone(), "")
+        .Object { keys, values } => if keys.len() > 0 && values.len() > 0 {
+            let arg = values.get(0)
+            let t = match arg {
+                .Str { value } => value.clone()
+                .Object { .. } => word(arg, "account").clone()
+                _ => ""
+            }
+            (keys.get(0).clone(), t)
+        } else { ("", "") }
+        _ => ("", "")
+    }
+    if folder_command_global_conflicts(name) { return true }
+    if folder_command_account_conflicts(name) { return target == "" || target == account }
+    false
+}
+
+pub fn active_folder_conflicts(folder_pull: ActiveFolder, work: Work) -> bool {
+    let acct = active_folder_account(folder_pull)
+    if acct == "" { return false }
+    match work {
+        .SignInImap { .. } | .SignInGoogle { .. } | .SignInMicrosoft { .. }
+        | .MailboxChanges { .. } | .Release { .. } | .UploadDraft { .. } | .Import { .. } => true
+        .Command { json } => folder_command_conflicts(acct, json)
+        .ServiceAsk { ask } => ask.resume != 0 || folder_command_conflicts(acct, ask.command)
+        _ => false
+    }
+}
+
+pub fn active_folder_matches(folder_pull: ActiveFolder, account: str, folder: str, now_ms: u64) -> bool {
+    match folder_pull {
+        .Imap { account: a, folder: f, link, listed_ms, .. } =>
+            a == account && f == folder && link.alive() && !pull_listing_stale(listed_ms, false, now_ms)
+        .None => false
+    }
+}
+
+pub fn active_folder_flush_open(mut db: sqlite.Db, mut folder_pull: ActiveFolder) -> bool
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } fails { sqlite.SqliteError } {
+    let cur = ActiveFolder.None
+    std.mem.swap(mut cur, mut folder_pull)
+    match move cur {
+        .None => false
+        .Imap { account, folder, link, place, reset, batch, size, changes, idx, revisit, ridx, end, result, listed_ms, retries } => {
+            let committed = false
+            if batch.items.len() > 0 {
+                let ok = try {
+                    pull_items(mut db, batch, mut result)?
+                    batch.reset = false
+                    batch.items.clear()
+                    size = 0
+                    committed = true
+                    true
+                } catch {
+                    sqlite.SqliteError { kind: k, extended, offset, message } => {
+                        provider.ImapLink.close(move link)
+                        fail sqlite.SqliteError { kind: k, extended, offset, message: message.clone() }
+                    }
+                    _ => false
+                }
+                if !ok {
+                    provider.ImapLink.close(move link)
+                    return false
+                }
+            }
+            active_folder_replace(mut folder_pull, ActiveFolder.Imap {
+                account, folder, link, place, reset, batch, size, changes, idx, revisit, ridx, end, result, listed_ms, retries
+            })
+            committed
+        }
+    }
+}
+
+/// Execute at most one message-body network fetch (or up to 32 pure-metadata items) on an active
+/// non-inbox IMAP folder pull. Never modifies inbox_trouble, account rights, or inbox autosync pace.
+pub fn active_folder_step(mut db: sqlite.Db, mut folder_pull: ActiveFolder, now_ms: u64,
+                          rx: std.sync.Channel<Work>) -> PullStep
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
+    fails { sqlite.SqliteError } {
+    let path = post.path_state(db)
+    if rx.is_closed() || path.offline() || path.limited() {
+        active_folder_flush_and_drop(mut db, mut folder_pull)
+        return PullStep { done: true }
+    }
+    let cur = ActiveFolder.None
+    std.mem.swap(mut cur, mut folder_pull)
+    match move cur {
+        .None => PullStep {}
+        .Imap { account, folder, link, place, reset, batch, size, changes, idx, revisit, ridx, end, result, listed_ms, retries } => {
+            if !link.alive() || pull_listing_stale(listed_ms, false, now_ms) {
+                active_folder_flush_close(mut db, ActiveFolder.Imap {
+                    account, folder, link, place, reset, batch, size, changes, idx, revisit, ridx, end, result, listed_ms, retries
+                })
+                return PullStep { done: true, relist: true }
+            }
+            let committed = false
+            let meta: u64 = 0
+            let failed = false
+            let fetched_one = false
+            while !failed && idx < changes.len() {
+                let ch = changes[idx].clone()
+                idx += 1
+                match ch {
+                    .Present { key, .. } => {
+                        fetched_one = true
+                        let got: Result<post.SyncItem, bool> = try {
+                            let item = imap_item(mut link, place, key, mut size)?
+                            .Ok(move item)
+                        } catch {
+                            _ => .Err(true)
+                        }
+                        match move got {
+                            .Ok(item) => {
+                                batch.items.push(move item)
+                                if revisit.len() > 0 { skip_visited(mut revisit, key) }
+                            }
+                            .Err(_) => { failed = true; break }
+                        }
+                        break
+                    }
+                    .Flags { key, unread, starred } => {
+                        try {
+                            if post.copy_cid(mut db, account, key)? is .Some(_) {
+                                batch.items.push(post.SyncItem.Flags { key: key.clone(), unread, starred })
+                            }
+                        } catch {
+                            sqlite.SqliteError { kind: k, extended, offset, message } => {
+                                provider.ImapLink.close(move link)
+                                fail sqlite.SqliteError { kind: k, extended, offset, message: message.clone() }
+                            }
+                        }
+                        meta += 1
+                        if meta >= 32 { break }
+                    }
+                    .Removed { key } => {
+                        if !reset { batch.items.push(post.SyncItem.Removed(key.clone())) }
+                        if revisit.len() > 0 { skip_visited(mut revisit, key) }
+                        meta += 1
+                        if meta >= 32 { break }
+                    }
+                    _ => { failed = true; break }
+                }
+            }
+            if !failed && !fetched_one && idx >= changes.len() && ridx < revisit.len() {
+                let key = revisit[ridx].clone()
+                ridx += 1
+                let got: Result<post.SyncItem, bool> = try {
+                    let item = imap_item(mut link, place, key, mut size)?
+                    .Ok(move item)
+                } catch {
+                    _ => .Err(true)
+                }
+                match move got {
+                    .Ok(item) => batch.items.push(move item)
+                    .Err(_) => { failed = true }
+                }
+            }
+            if failed {
+                if batch.items.len() > 0 {
+                    let flushed = try { let _ = pull_items(mut db, batch, mut result)?; true } catch { _ => false }
+                    if flushed { committed = true }
+                }
+                provider.ImapLink.close(move link)
+                return PullStep { committed, done: true }
+            }
+            if idx >= changes.len() && ridx >= revisit.len() {
+                let save_ok = try {
+                    batch.end = move end
+                    pull_items(mut db, batch, mut result)?
+                    committed = true
+                    true
+                } catch {
+                    sqlite.SqliteError { kind: k, extended, offset, message } => {
+                        provider.ImapLink.close(move link)
+                        fail sqlite.SqliteError { kind: k, extended, offset, message: message.clone() }
+                    }
+                    _ => false
+                }
+                provider.ImapLink.close(move link)
+                let _ = save_ok
+                return PullStep { committed, done: true }
+            }
+            let chunk_ok = try {
+                if pull_step_chunk(mut db, mut batch, mut result, mut size)? { committed = true }
+                true
+            } catch {
+                sqlite.SqliteError { kind: k, extended, offset, message } => {
+                    provider.ImapLink.close(move link)
+                    fail sqlite.SqliteError { kind: k, extended, offset, message: message.clone() }
+                }
+                _ => false
+            }
+            if !chunk_ok {
+                provider.ImapLink.close(move link)
+                return PullStep { committed, done: true }
+            }
+            active_folder_replace(mut folder_pull, ActiveFolder.Imap {
+                account, folder, link, place, reset, batch, size, changes, idx, revisit, ridx, end, result, listed_ms, retries
+            })
+            PullStep { committed, done: false }
+        }
     }
 }
 
