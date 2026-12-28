@@ -1408,9 +1408,16 @@ fn wire_answer(mut s: Shell, kind: ReqKind, tag: str, data: std.json.Value) -> b
         }
         .Foreground { .. } => return tag == "Configured"
         .FolderRead { account, folder, scope } => {
-            if tag != "Configured" { return false }
+            if tag != "Configured" && tag != "Checking" { return false }
             folder_updated(mut s, account)
-            if scope == "" { s.say("Checked ${first_words(folder, 48)}", .Quiet, "", .Nothing, 3000) }
+            if scope == "" {
+                let words = if tag == "Checking" {
+                    "Syncing ${first_words(folder, 48)} in the background…"
+                } else {
+                    "Checked ${first_words(folder, 48)}"
+                }
+                s.say(words, .Quiet, "", .Nothing, 3000)
+            }
         }
         .CheckMail => {
             if tag != "Configured" { return false }
@@ -2153,6 +2160,9 @@ fn wire_changed(mut s: Shell, change: std.json.Value, all: bool) {
     if s.reader.open && (all || (wire_flag(change, "reader") && wire_affects(field(change, "threads"), s.reader.key))) {
         let key = s.reader.key.clone()
         request(mut s, .Reader { key })
+    }
+    if all && s.palette.open && s.palette.mode is .Drafts {
+        request(mut s, .DraftRows { account: s.palette.draft_account.clone() })
     }
 }
 
