@@ -263,6 +263,7 @@ fn mp_outline(mut msg: Message, mut p: MailPage, first: bool) -> MpShown {
         doc.images[i].px_w = old.px_w
         doc.images[i].px_h = old.px_h
         doc.images[i].plate = old.plate
+        if im.alt == "" && old.alt != "" { doc.images[i].alt = old.alt.clone() }
     }
     let sources = photo_sources(doc)
     sources.was = p.was.clone()

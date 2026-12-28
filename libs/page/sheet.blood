@@ -301,7 +301,7 @@ priv fn sht_darken(mut p: Page, pal: paper.Palette) {
     // The bullets and numbers of lists are marks, and so are pictures, whose descriptions stand in for them.
     for i in 0..p.marks.len() {
         let m = p.marks[i]
-        if (m.kind is .Bullet) || ((m.kind is .Picture) && p.images[m.of.to_u64()].alt != "") { p.marks[i].look = sht_bare(mut p, light, mut bare, m.at, m.look, mut steps, pal) }
+        if m.kind is .Bullet | .Picture { p.marks[i].look = sht_bare(mut p, light, mut bare, m.at, m.look, mut steps, pal) }
     }
     for i in 0..p.marks.len() { if light[i] { p.marks[i].ink = 0 } }
 }

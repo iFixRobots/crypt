@@ -408,6 +408,7 @@ pub fn pictures_turn(mut s: Shell, mut sh: ui.Window) -> bool needs { ui.WindowH
         if msg.rich && msg.doc_ready { photo_boxes(s.photos.local, mut msg) }
     }
     let sets: Vec<PicSet> = []
+    let labels: Vec<(u64, u64, str)> = []
     let asks: Vec<str> = []
     for m in 0..s.reader.messages.len() {
         let msg = s.reader.messages[m]
@@ -416,8 +417,12 @@ pub fn pictures_turn(mut s: Shell, mut sh: ui.Window) -> bool needs { ui.WindowH
         for j in 0..msg.doc.images.len() {
             let img = msg.doc.images[j]
             if img.kind is .Remote && img.reserve && img.tex == 0 && !img.tracker && img.shown {
-                if photo_find(s.pictures, msg.id, img.src) is .Some(item) && s.pictures.items[item].state == PicState.Shown {
-                    sets.push(PicSet { message: m, image: j, item })
+                if photo_find(s.pictures, msg.id, img.src) is .Some(item) {
+                    if s.pictures.items[item].state == PicState.Shown {
+                        sets.push(PicSet { message: m, image: j, item })
+                    } else if s.pictures.items[item].auth_host != "" && img.alt == "" {
+                        labels.push((m, j, "Sign in to ${s.pictures.items[item].auth_host}"))
+                    }
                 }
                 continue
             }
@@ -448,6 +453,12 @@ pub fn pictures_turn(mut s: Shell, mut sh: ui.Window) -> bool needs { ui.WindowH
         if set.message != last { s.reader.messages[set.message].doc_rev += 1 }
         last = set.message
     }
+    let last_label = s.reader.messages.len()
+    for (m, j, text) in labels {
+        s.reader.messages[m].doc.images[j].alt = text.clone()
+        if m != last_label { s.reader.messages[m].doc_rev += 1 }
+        last_label = m
+    }
     for msg in mut s.reader.messages { if msg.page is .Some(_) { page_pictures(mut msg) } }
     let cut = page_cuts(mut s, mut sh)
     for id in asks {
@@ -456,5 +467,5 @@ pub fn pictures_turn(mut s: Shell, mut sh: ui.Window) -> bool needs { ui.WindowH
         request(mut s, .Pictures { key, message: id.clone() })
     }
     s.pictures.stamp = pic_stamp(s.reader)
-    loaded || cut || sets.len() > 0 || asks.len() > 0
+    loaded || cut || sets.len() > 0 || labels.len() > 0 || asks.len() > 0
 }

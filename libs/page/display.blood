@@ -521,7 +521,7 @@ priv fn dsp_face(mut d: DspState, src: Source, t: Tree, l: Layout, b: u64) {
     if (x.kind is .Picture) && x.image != 0 && d.page.images[(x.image - 1).to_u64()].keeps_box() {
         let r = dsp_box(d, l, b)
         // A description is set in the type of the picture's place, for as long as there is no picture.
-        let look = if d.page.images[(x.image - 1).to_u64()].alt == "" { 0 } else { dsp_said(mut d, s, t.strut(b), a) }
+        let look = dsp_said(mut d, s, t.strut(b), a)
         let mark = Mark { kind: .Picture, at: dsp_inner(r, g.inset), radii: dsp_within(dsp_radii(s, r.w, r.h), g.inset), of: x.image - 1, look, fit: s.fit, fit_x: s.fit_x, fit_y: s.fit_y, alpha: a.opacity, clip: a.inside, link: x.link, node: x.node }
         if dsp_mark(mut d, mark) { dsp_shown(mut d, x.image - 1, x.at) }
     }
