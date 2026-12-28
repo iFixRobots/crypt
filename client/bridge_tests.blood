@@ -56,7 +56,9 @@ test "local_command and bridge_after_step survive a locked database without cras
         let sched = autosync_start(wal_path, 0)
         let age = InboxAge {}
         let idle = IdleState {}
-        let due: u64 = 0
+        let imap = ImapPool.new(false)
+        defer { imap.close(); ImapPool.release(move imap) }
+        let due = DesktopWake { at: 0, incoming: 0 }
         let rev: u64 = 42
 
         // Under WAL, an exclusive write lock makes local_command return Busy while keeping rev untouched when update_rev=false.
@@ -68,7 +70,7 @@ test "local_command and bridge_after_step survive a locked database without cras
         rw.exec("PRAGMA busy_timeout = 0")?
         wal_locker.exec("BEGIN EXCLUSIVE")?
         let busy = local_command(mut rw, "{\"SetAutoImages\":true}")
-        let wal_step = bridge_after_step(mut rw, [], mut sched, mut age, mut idle, ctl_tx, ev, false, false, 0, mail_tx, mut due, mut rev, false, true)?
+        let wal_step = bridge_after_step(mut rw, [], mut sched, mut age, mut idle, ctl_tx, ev, imap, false, false, 0, mail_tx, mut due, mut rev, false, true)?
         wal_locker.exec("ROLLBACK")?
         assert busy == "{\"err\":\"Busy\"}"
         assert wal_step == .Ok && rev == 42
@@ -84,10 +86,10 @@ test "local_command and bridge_after_step survive a locked database without cras
         ro.exec("PRAGMA busy_timeout = 0")?
         del_locker.exec("BEGIN EXCLUSIVE")?
         let before_ms = wall_ms()
-        let step = bridge_after_step(mut ro, [], mut sched, mut age, mut idle, ctl_tx, ev, false, false, 0, mail_tx, mut due, mut rev, true, true)?
+        let step = bridge_after_step(mut ro, [], mut sched, mut age, mut idle, ctl_tx, ev, imap, false, false, 0, mail_tx, mut due, mut rev, true, true)?
         del_locker.exec("ROLLBACK")?
         assert step == .Busy
-        assert due >= before_ms + BRIDGE_BUSY_BACKOFF_MS
+        assert due.at >= before_ms + BRIDGE_BUSY_BACKOFF_MS
         assert rev == 42
     }
 }

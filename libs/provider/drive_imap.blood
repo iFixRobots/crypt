@@ -25,6 +25,7 @@ pub linear struct ImapLink {
     folders: Vec<ImapFolder> = []
     fault: Option<WireFault> = .None
     broke: Option<ProviderError> = .None
+    interruptible: bool = false
 }
 
 pub fn imapd_cause(l: ImapLink) -> ProviderError {
@@ -52,6 +53,32 @@ fn imapd_wire_lost(mut l: ImapLink, fault: WireFault) {
 /// One transport turn: flush pending output wiped, then read once and feed the session. Never
 /// fails; records the first fault so the flow or awaited command decides the outcome next.
 pub fn imapd_turn(mut l: ImapLink, deadline_ns: u64) needs { MailWire, std.sys.Clock } {
+    imapd_turn_while(mut l, deadline_ns, |_now: u64| -> bool { true })
+}
+
+/// A timed-out read leaves the stream usable. Split long waits without ever
+/// resetting the operation or idle deadline, or sending the command twice.
+fn imapd_recv(l: ImapLink, deadline_ns: u64, proceed: |u64| -> bool) -> Vec<u8>
+    needs { MailWire, std.sys.Clock } fails { WireFault } {
+    if !l.interruptible { return wire_recv(l.conn, l.wire, deadline_ns)? }
+    let by = std.num.min<u64>(deadline_ns, wire_deadline(std.sys.Clock.now(), l.wire.idle_ms))
+    loop {
+        let now = std.sys.Clock.now()
+        if !proceed(now) { fail .Closed }
+        let slice = wire_wait_ms(now, by, 250)
+        if slice == 0 { fail .Timeout }
+        try { return MailWire.read(l.conn, WIRE_READ_MAX, slice)? } catch {
+            WireFault.Timeout => continue
+            _ => ?
+        }
+    }
+}
+
+fn imapd_turn_while(mut l: ImapLink, deadline_ns: u64, proceed: |u64| -> bool) needs { MailWire, std.sys.Clock } {
+    if !proceed(std.sys.Clock.now()) {
+        imapd_wire_lost(mut l, .Closed)
+        return
+    }
     let out: Vec<u8> = l.session.take_output()
     if out.len() > 0 {
         try {
@@ -65,7 +92,7 @@ pub fn imapd_turn(mut l: ImapLink, deadline_ns: u64) needs { MailWire, std.sys.C
     }
     if l.session.state() is .Closed { return }
     let bytes: Vec<u8> = try {
-        wire_recv(l.conn, l.wire, deadline_ns)?
+        imapd_recv(l, deadline_ns, proceed)?
     } catch {
         f => {
             imapd_wire_lost(mut l, f)
@@ -91,6 +118,10 @@ pub fn imapd_turn(mut l: ImapLink, deadline_ns: u64) needs { MailWire, std.sys.C
 }
 
 fn imapd_await_ok(mut l: ImapLink, deadline_ns: u64) needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    imapd_await_while(mut l, deadline_ns, |_now: u64| -> bool { true })?
+}
+
+fn imapd_await_while(mut l: ImapLink, deadline_ns: u64, proceed: |u64| -> bool) needs { MailWire, std.sys.Clock } fails { ProviderError } {
     loop {
         if l.session.poll() is .Some(done) {
             try {
@@ -101,11 +132,11 @@ fn imapd_await_ok(mut l: ImapLink, deadline_ns: u64) needs { MailWire, std.sys.C
             break
         }
         if !l.session.busy() { fail imapd_cause(l) }
-        imapd_turn(mut l, deadline_ns)
+        imapd_turn_while(mut l, deadline_ns, proceed)
     }
 }
 
-fn imapd_prepare(mut l: ImapLink, deadline_ns: u64) -> Vec<ImapFolder> needs { MailWire, std.sys.Clock } fails { ProviderError } {
+fn imapd_prepare(mut l: ImapLink, deadline_ns: u64, proceed: |u64| -> bool) -> Vec<ImapFolder> needs { MailWire, std.sys.Clock } fails { ProviderError } {
     if !l.alive() { fail imapd_cause(l) }
     let flow: ImapPrepare = ImapPrepare.new()
     let folders: Vec<ImapFolder> = loop {
@@ -116,23 +147,23 @@ fn imapd_prepare(mut l: ImapLink, deadline_ns: u64) -> Vec<ImapFolder> needs { M
         }
         match move step {
             .Some(found) => break found,
-            .None => imapd_turn(mut l, deadline_ns),
+            .None => imapd_turn_while(mut l, deadline_ns, proceed),
         }
     }
     l.folders = folders.clone()
     folders
 }
 
-fn imapd_auth(mut l: ImapLink, sign_in: SignIn, by: u64, require_auth: bool) needs { MailWire, std.sys.Clock } fails { ProviderError } {
+fn imapd_auth(mut l: ImapLink, sign_in: SignIn, by: u64, require_auth: bool, proceed: |u64| -> bool) needs { MailWire, std.sys.Clock } fails { ProviderError } {
     while l.session.state() is .Greeting {
-        imapd_turn(mut l, by)
+        imapd_turn_while(mut l, by, proceed)
     }
     if l.session.state() is .Closed { fail imapd_cause(l) }
     if require_auth && !(l.session.state() is .NotAuthenticated) { fail .Protocol }
     if !(l.session.state() is .Authenticated) {
         if l.session.capabilities().len() == 0 {
             l.session.capability()?
-            imapd_await_ok(mut l, by)?
+            imapd_await_while(mut l, by, proceed)?
         }
         let offered: Vec<str> = []
         for cap in l.session.capabilities() {
@@ -143,7 +174,7 @@ fn imapd_auth(mut l: ImapLink, sign_in: SignIn, by: u64, require_auth: bool) nee
         let has_plain = wirec_offers(offered, "PLAIN")
         if !has_plain && sign_in is .Password { user, secret } && !l.session.has_capability("LOGINDISABLED") {
             l.session.login(user, secret)?
-            imapd_await_ok(mut l, by)?
+            imapd_await_while(mut l, by, proceed)?
             if require_auth && !(l.session.state() is .Authenticated) { fail .Protocol }
         } else {
             let start: SaslStart = sasl_start(sign_in, offered, l.server)?
@@ -154,28 +185,39 @@ fn imapd_auth(mut l: ImapLink, sign_in: SignIn, by: u64, require_auth: bool) nee
             wire_wipe(mut response)
             if asked is .Err(e) { fail e }
             if require_auth {
-                while msi_initial_due(l.session) { imapd_turn(mut l, by) }
+                while msi_initial_due(l.session) { imapd_turn_while(mut l, by, proceed) }
                 let queued: bool = l.session.busy()
-                imapd_await_ok(mut l, by)?
+                imapd_await_while(mut l, by, proceed)?
                 if !queued || !(l.session.state() is .Authenticated) { fail .Protocol }
             } else {
-                imapd_await_ok(mut l, by)?
+                imapd_await_while(mut l, by, proceed)?
             }
         }
     }
 }
 
-fn imapd_start(mut l: ImapLink, sign_in: SignIn, by: u64) needs { MailWire, std.sys.Clock } fails { ProviderError } {
-    imapd_auth(mut l, sign_in, by, false)?
+fn imapd_start(mut l: ImapLink, sign_in: SignIn, by: u64, proceed: |u64| -> bool) needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    imapd_auth(mut l, sign_in, by, false, proceed)?
     let list_by: u64 = if l.wire.stream_ms > l.wire.total_ms {
         wire_deadline(std.sys.Clock.now(), imapd_stream_hard_ms(l.wire))
     } else { by }
-    let _folders: Vec<ImapFolder> = imapd_prepare(mut l, list_by)?
+    let _folders: Vec<ImapFolder> = imapd_prepare(mut l, list_by, proceed)?
 }
 
 /// Open a verified implicit-TLS IMAP link to `server`, authenticate with `sign_in`, negotiate
 /// sync extensions and list the server's folders. Closes the connection on any failure.
 pub fn imap_open(server: MailServer, sign_in: SignIn, wire: WireLimits, limits: ImapLimits) -> ImapLink needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    imapd_open(server, sign_in, wire, limits, false, |_now: u64| -> bool { true })?
+}
+
+pub fn imap_open_while(server: MailServer, sign_in: SignIn, wire: WireLimits, limits: ImapLimits, proceed: |u64| -> bool)
+    -> ImapLink needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    imapd_open(server, sign_in, wire, limits, true, proceed)?
+}
+
+fn imapd_open(server: MailServer, sign_in: SignIn, wire: WireLimits, limits: ImapLimits,
+              interruptible: bool, proceed: |u64| -> bool) -> ImapLink needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    if !proceed(std.sys.Clock.now()) { fail .Offline }
     let by: u64 = wire_deadline(std.sys.Clock.now(), wire.total_ms)
     let w: WireLimits = wire
     w.connect_ms = wire_wait_ms(std.sys.Clock.now(), by, w.connect_ms)
@@ -186,9 +228,10 @@ pub fn imap_open(server: MailServer, sign_in: SignIn, wire: WireLimits, limits: 
         session: ImapSession.new(limits, true),
         server: server.clone(),
         wire: w,
+        interruptible,
     }
     try {
-        imapd_start(mut l, sign_in, by)?
+        imapd_start(mut l, sign_in, by, proceed)?
     } catch {
         e => {
             let err: ProviderError = imapd_refine(l, e)
@@ -214,7 +257,7 @@ pub fn imap_verify(server: MailServer, sign_in: SignIn, wire: WireLimits, limits
         wire: w,
     }
     try {
-        imapd_auth(mut l, sign_in, by, true)?
+        imapd_auth(mut l, sign_in, by, true, |_now: u64| -> bool { true })?
     } catch {
         e => {
             let err: ProviderError = imapd_refine(l, e)
@@ -240,18 +283,54 @@ pub fn ImapLink.folders(l: ImapLink) -> Vec<ImapFolder> {
     l.folders.clone()
 }
 
+pub fn ImapLink.idle_grew(l: ImapLink) -> bool {
+    l.session.idle_growth
+}
+
+/// Look only for new UIDs on the examined IDLE mailbox. A range ending
+/// in * can return the old last UID even when no new mail exists.
+pub fn ImapLink.arrivals_while(mut l: ImapLink, place: ImapPlace, high: u32, proceed: |u64| -> bool)
+    -> Vec<u32> needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    if !l.alive() { fail imapd_cause(l) }
+    if place.validity == 0 || high >= IMAP_STAR - 1 { fail .InvalidCheckpoint }
+    let .Some(selected) = l.session.mailbox() else { fail .Offline }
+    if !selected.read_only || selected.name != place.mailbox || selected.validity != place.validity ||
+        selected.uid_not_sticky { fail .InvalidCheckpoint }
+    let by = wire_deadline(std.sys.Clock.now(), l.wire.total_ms)
+    l.session.uid_fetch_flags(imapf_epoch(place), [ImapRange { lo: high + 1, hi: IMAP_STAR }], 0)?
+    loop {
+        if l.session.poll() is .Some(done) {
+            done.check()?
+            let ids: Vec<u32> = []
+            for row in done.fetched {
+                if row.uid is .Some(uid) && uid > high && uid < IMAP_STAR { ids.push(uid) }
+            }
+            ids.sort()
+            ids.dedup()
+            return ids
+        }
+        if !l.session.busy() { fail imapd_cause(l) }
+        imapd_turn_while(mut l, by, proceed)
+    }
+}
+
 /// Refresh and replace the link's folder listing. Each write chunk and read stays bounded by
 /// `write_ms` / `idle_ms`, with the overall listing capped by `max(total_ms, stream_ms)`.
 pub fn ImapLink.list(mut l: ImapLink) -> Vec<ImapFolder> needs { MailWire, std.sys.Clock } fails { ProviderError } {
     if !l.alive() { fail imapd_cause(l) }
     let by: u64 = wire_deadline(std.sys.Clock.now(), imapd_stream_hard_ms(l.wire))
-    imapd_prepare(mut l, by)?
+    imapd_prepare(mut l, by, |_now: u64| -> bool { true })?
 }
 
 /// Reconcile `mailbox` against `checkpoint` and `known` rows. `wire_send` and `wire_recv` cap
 /// each chunk at `write_ms` and each silence at `idle_ms`; the whole listing stays under
 /// `max(total_ms, stream_ms)` so steadily streaming servers finish past short `total_ms` values.
 pub fn ImapLink.sync(mut l: ImapLink, mailbox: str, key: str, checkpoint: str, known: Vec<ImapSeen>) -> ImapSynced needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    l.sync_while(mailbox, key, checkpoint, known, |_now: u64| -> bool { true })?
+}
+
+pub fn ImapLink.sync_while(mut l: ImapLink, mailbox: str, key: str, checkpoint: str, known: Vec<ImapSeen>, proceed: |u64| -> bool)
+    -> ImapSynced needs { MailWire, std.sys.Clock } fails { ProviderError } {
     if !l.alive() { fail imapd_cause(l) }
     let hard_by: u64 = wire_deadline(std.sys.Clock.now(), imapd_stream_hard_ms(l.wire))
     let flow: ImapSync = ImapSync.new(mailbox, key, checkpoint, known)
@@ -263,13 +342,18 @@ pub fn ImapLink.sync(mut l: ImapLink, mailbox: str, key: str, checkpoint: str, k
         }
         match move step {
             .Some(synced) => break synced,
-            .None => imapd_turn(mut l, hard_by),
+            .None => imapd_turn_while(mut l, hard_by, proceed),
         }
     }
 }
 
 /// Read the raw RFC 822 bytes and flags of `uid` in `place`, failing `.Limit` past `max_bytes`.
 pub fn ImapLink.read(mut l: ImapLink, place: ImapPlace, uid: u32, max_bytes: u64) -> ImapRaw needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    l.read_while(place, uid, max_bytes, |_now: u64| -> bool { true })?
+}
+
+pub fn ImapLink.read_while(mut l: ImapLink, place: ImapPlace, uid: u32, max_bytes: u64, proceed: |u64| -> bool)
+    -> ImapRaw needs { MailWire, std.sys.Clock } fails { ProviderError } {
     if !l.alive() { fail imapd_cause(l) }
     let by: u64 = wire_deadline(std.sys.Clock.now(), l.wire.total_ms)
     let flow: ImapRead = ImapRead.new(place, uid, max_bytes)
@@ -281,7 +365,7 @@ pub fn ImapLink.read(mut l: ImapLink, place: ImapPlace, uid: u32, max_bytes: u64
         }
         match move step {
             .Some(raw) => break raw,
-            .None => imapd_turn(mut l, by),
+            .None => imapd_turn_while(mut l, by, proceed),
         }
     }
 }
@@ -311,18 +395,31 @@ pub fn ImapLink.search(mut l: ImapLink, folder: str, query: ImapQuery, limit: u3
 /// Apply `mutation` to `uids` in `place`. A write that left before a stream loss reports
 /// `Outcome.Uncertain` per affected target instead of failing.
 pub fn ImapLink.apply(mut l: ImapLink, place: ImapPlace, uids: Vec<u32>, mutation: Mutation, to_key: str) -> Vec<TargetResult> needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    let flow = ImapApply.new(place, uids, mutation, to_key)
+    l.apply_flow(mut flow)?
+}
+
+pub fn ImapLink.apply_flow(mut l: ImapLink, mut flow: ImapApply) -> Vec<TargetResult> needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    l.apply_while(mut flow, |_now: u64| -> bool { true })?
+}
+
+/// Check again before the mutation leaves. After that point only the
+/// server's acknowledgement or a lost connection can settle the command.
+pub fn ImapLink.apply_while(mut l: ImapLink, mut flow: ImapApply, proceed: |u64| -> bool)
+    -> Vec<TargetResult> needs { MailWire, std.sys.Clock } fails { ProviderError } {
     if !l.alive() { fail imapd_cause(l) }
     let by: u64 = wire_deadline(std.sys.Clock.now(), l.wire.total_ms)
-    let flow: ImapApply = ImapApply.new(place, uids, mutation, to_key)
     loop {
-        let step: Option<Vec<TargetResult>> = try {
-            flow.step(mut l.session)?
-        } catch {
-            e => fail imapd_refine(l, e),
-        }
-        match move step {
-            .Some(results) => break results,
-            .None => imapd_turn(mut l, by),
+        let step = try { flow.step(mut l.session)? } catch { e => fail imapd_refine(l, e) }
+        if step is .Some(results) { return move results }
+        if flow.stage is .Writing {
+            if !l.session.taken && !proceed(std.sys.Clock.now()) {
+                l.session.transport_closed()
+                fail .NotSent
+            }
+            imapd_turn(mut l, by)
+        } else {
+            imapd_turn_while(mut l, by, proceed)
         }
     }
 }
@@ -330,10 +427,15 @@ pub fn ImapLink.apply(mut l: ImapLink, place: ImapPlace, uids: Vec<u32>, mutatio
 /// Open `mailbox` read-only (`EXAMINE`) so watching it never clears `\Recent` or alters flags.
 pub fn ImapLink.select_readonly(mut l: ImapLink, mailbox: str) -> ImapMailbox
     needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    l.select_readonly_while(mailbox, |_now: u64| -> bool { true })?
+}
+
+pub fn ImapLink.select_readonly_while(mut l: ImapLink, mailbox: str, proceed: |u64| -> bool) -> ImapMailbox
+    needs { MailWire, std.sys.Clock } fails { ProviderError } {
     if !l.alive() { fail imapd_cause(l) }
     let by: u64 = wire_deadline(std.sys.Clock.now(), l.wire.idle_ms)
     l.session.select(mailbox, true)?
-    imapd_await_ok(mut l, by)?
+    imapd_await_while(mut l, by, proceed)?
     match l.session.mailbox() {
         .Some(mb) => mb,
         .None => fail .Protocol,
@@ -342,6 +444,11 @@ pub fn ImapLink.select_readonly(mut l: ImapLink, mailbox: str) -> ImapMailbox
 
 /// Issue RFC 2177 `IDLE` and wait for the server's `+` continuation.
 pub fn ImapLink.idle_begin(mut l: ImapLink) needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    l.idle_begin_while(|_now: u64| -> bool { true })?
+}
+
+pub fn ImapLink.idle_begin_while(mut l: ImapLink, proceed: |u64| -> bool)
+    needs { MailWire, std.sys.Clock } fails { ProviderError } {
     if !l.alive() { fail imapd_cause(l) }
     l.session.start_idle()?
     let by: u64 = wire_deadline(std.sys.Clock.now(), l.wire.idle_ms)
@@ -352,7 +459,7 @@ pub fn ImapLink.idle_begin(mut l: ImapLink) needs { MailWire, std.sys.Clock } fa
             fail .Protocol
         }
         if !l.session.in_idle() || !l.alive() { fail imapd_cause(l) }
-        imapd_turn(mut l, by)
+        imapd_turn_while(mut l, by, proceed)
     }
 }
 
@@ -410,10 +517,14 @@ pub fn ImapLink.idle_poll(mut l: ImapLink, wait_ms: u64) -> ImapIdleEvent
 
 /// Terminate an active `IDLE` with untagged `DONE\r\n` and await its tagged completion.
 pub fn ImapLink.idle_end(mut l: ImapLink) needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    l.idle_end_while(|_now: u64| -> bool { true })?
+}
+
+pub fn ImapLink.idle_end_while(mut l: ImapLink, proceed: |u64| -> bool) needs { MailWire, std.sys.Clock } fails { ProviderError } {
     if !l.alive() || !l.session.in_idle() { return }
     l.session.end_idle()?
     let by: u64 = wire_deadline(std.sys.Clock.now(), 10_000)
-    imapd_await_ok(mut l, by)?
+    imapd_await_while(mut l, by, proceed)?
 }
 
 fn imapd_logout(mut l: ImapLink) needs { MailWire, std.sys.Clock } {

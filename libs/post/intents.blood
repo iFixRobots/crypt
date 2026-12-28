@@ -197,8 +197,16 @@ priv fn wi_apply_copy_done(mut db: sqlite.Db, row: wi_SettleRow, verb: IntentVer
                     exec(mut db, "DELETE FROM copies WHERE cid = ?1", [.Int(row.cid)])?
                 } else {
                     let ep: i64 = stream_epoch(mut db, row.account, row.dest)?
-                    exec(mut db, "UPDATE copies SET key = ?2, uid = ?3, place = ?4, epoch = ?5 WHERE cid = ?1",
-                        [.Int(row.cid), .Text(moved.key.clone()), .UInt(moved.uid.to_u64()), .Text(row.dest.clone()), .Int(ep)])?
+                    let unread: sqlite.Value = .Null
+                    let starred: sqlite.Value = .Null
+                    if moved.flags is .Some(flags) && flags.uid == moved.uid {
+                        unread = .Bool(flags.unread)
+                        starred = .Bool(flags.starred)
+                    }
+                    exec(mut db, "UPDATE copies SET key = ?2, uid = ?3, place = ?4, epoch = ?5,
+                        unread = coalesce(?6, unread), starred = coalesce(?7, starred) WHERE cid = ?1",
+                        [.Int(row.cid), .Text(moved.key.clone()), .UInt(moved.uid.to_u64()), .Text(row.dest.clone()), .Int(ep),
+                         move unread, move starred])?
                 }
             } else {
                 exec(mut db, "DELETE FROM copies WHERE cid = ?1", [.Int(row.cid)])?
@@ -475,49 +483,48 @@ priv fn wi_dest_lost(mut db: sqlite.Db, account: str, verb: IntentVerb, dest: st
     false
 }
 
+/// Keep the scheduler and the durable claim on the same set of messages.
+/// A destructive operation under review must not hold up unrelated edits.
+pub const INTENTS_TRASH_REVIEW: u64 = 50
+
+const WI_READY: str = "FROM intents i WHERE i.account=?1 AND i.state='queued'
+    AND NOT EXISTS (SELECT 1 FROM intents e WHERE e.rid=i.rid AND e.id<i.id
+        AND e.state IN ('queued','sending','uncertain'))"
+
+const WI_AUTOMATIC: str = "i.op NOT IN (
+    SELECT q.op FROM intents q
+    WHERE q.account=?1 AND q.state='queued' AND (q.verb='trash' OR
+        (q.verb='move' AND EXISTS (SELECT 1 FROM places p
+            WHERE p.account=q.account AND p.key=q.dest AND p.role='trash')))
+    GROUP BY q.op HAVING count(*) > ?2)"
+
+pub fn intents_ready_since(mut db: sqlite.Db, account: str) -> Option<i64>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    find_int(mut db, "SELECT i.created_ms ${WI_READY} AND ${WI_AUTOMATIC} ORDER BY i.created_ms LIMIT 1",
+        [.Text(account.clone()), .UInt(INTENTS_TRASH_REVIEW)])?
+}
+
 /// The queued intents of `account` whose turn it is, oldest first, at most `limit`: none
 /// while an earlier one of the same message is unresolved.
-/// SQL predicate selecting only head-of-line queued intents (not blocked behind an earlier
-/// unresolved intent on the same message).
-priv const wi_HEAD_OF_LINE: str = "AND NOT EXISTS (
-    SELECT 1 FROM intents e
-    WHERE e.rid = i.rid AND e.id < i.id AND e.state IN ('queued', 'sending', 'uncertain')
-)"
-
-/// Excludes any single op carrying >50 queued trash or move-to-trash intents so background sync
-/// holds the destructive burst for explicit review without stalling unrelated intents.
-priv const wi_NOT_MASS_TRASH: str = "AND i.op NOT IN (
-    SELECT i2.op FROM intents i2
-    LEFT JOIN places p2 ON p2.account = i2.account AND p2.key = i2.dest
-    WHERE i2.account = i.account AND i2.state = 'queued'
-        AND (i2.verb = 'trash' OR (i2.verb = 'move' AND p2.role = 'trash'))
-    GROUP BY i2.op HAVING count(*) > 50
-)"
-
 /// Count of unblocked queued intents for `account` with `created_ms <= cutoff_ms` (capped at
 /// `max_count`) and the oldest unblocked queued intent's `created_ms`, if any.
 pub fn intents_ripe_summary(mut db: sqlite.Db, account: str, cutoff_ms: u64, max_count: u64) -> (u64, Option<u64>)
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    let raw = find_int(mut db, "SELECT count(*) FROM intents i
-        WHERE i.account = ?1 AND i.state = 'queued' AND i.created_ms <= ?2 ${wi_HEAD_OF_LINE} ${wi_NOT_MASS_TRASH}",
-        [.Text(account.clone()), .UInt(cutoff_ms)])? ?? 0
+    let raw = find_int(mut db, "SELECT count(*) ${WI_READY} AND i.created_ms <= ?3 AND ${WI_AUTOMATIC}",
+        [.Text(account.clone()), .UInt(INTENTS_TRASH_REVIEW), .UInt(cutoff_ms)])? ?? 0
     let count = if raw <= 0 { 0u64 } else { std.num.min<u64>(raw.to_u64(), max_count) }
-    let oldest_i = find_int(mut db, "SELECT min(i.created_ms) FROM intents i
-        WHERE i.account = ?1 AND i.state = 'queued' ${wi_HEAD_OF_LINE} ${wi_NOT_MASS_TRASH}",
-        [.Text(account.clone())])?
+    let oldest_i = intents_ready_since(mut db, account)?
     let oldest: Option<u64> = if oldest_i is .Some(ms) && ms > 0 { .Some(ms.to_u64()) } else { .None }
     (count, oldest)
 }
 
-priv fn wi_next_rows(mut db: sqlite.Db, account: str, limit: u64, max_created_ms: u64) -> Vec<wi_IntentRow> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+priv fn wi_next_rows(mut db: sqlite.Db, account: str, limit: u64, cutoff_ms: u64) -> Vec<wi_IntentRow> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     let rows: Vec<wi_IntentRow> = []
     let st = db.prepare("SELECT i.id, i.op, i.cid, i.undo, i.verb, i.dest, i.state, i.attempt
-        FROM intents i
-        WHERE i.account = ?1 AND i.state = 'queued' AND (?3 = 0 OR (i.created_ms <= ?3 ${wi_NOT_MASS_TRASH}))
-            ${wi_HEAD_OF_LINE}
-        ORDER BY i.id ASC LIMIT ?2")?
+        ${WI_READY} AND (?3 = 0 OR (i.created_ms <= ?3 AND ${WI_AUTOMATIC}))
+        ORDER BY i.id ASC LIMIT ?4")?
     defer { let _ = try st.close() }
-    bind(mut st, [.Text(account.clone()), .UInt(limit), .UInt(max_created_ms)])?
+    bind(mut st, [.Text(account.clone()), .UInt(INTENTS_TRASH_REVIEW), .UInt(cutoff_ms), .UInt(limit)])?
     while st.step()? {
         rows.push(wi_IntentRow {
             id: st.int(0)?,
@@ -537,14 +544,14 @@ priv fn wi_next_rows(mut db: sqlite.Db, account: str, limit: u64, max_created_ms
 /// One whose copy is gone ends as gone, and one whose label or folder is no longer a place
 /// of the account as a conflict, with what waited for it let go: neither is handed over, and
 /// the queue is looked at again, so what cannot be sent never holds back what can.
-pub fn wi_claim(mut db: sqlite.Db, account: str, limit: u64, now_ms: u64, max_created_ms: u64) -> Vec<Intent> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+pub fn wi_claim(mut db: sqlite.Db, account: str, limit: u64, now_ms: u64, cutoff_ms: u64, one_command: bool = false) -> Vec<Intent> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     let _ = remote_gate(mut db, account)?
     let capped: u64 = wi_clamp_limit(limit)
     let out: Vec<Intent> = []
     let waiting: bool = true
     // Every look that claims nothing has settled each intent it found, so the looks end.
     while waiting && out.len() == 0 {
-        let rows: Vec<wi_IntentRow> = wi_next_rows(mut db, account, capped, max_created_ms)?
+        let rows: Vec<wi_IntentRow> = wi_next_rows(mut db, account, capped, cutoff_ms)?
         waiting = rows.len() > 0
         for r in rows {
             let copy_opt: Option<wi_CopyInfo> = wi_copy_info(mut db, r.cid)?
@@ -555,6 +562,12 @@ pub fn wi_claim(mut db: sqlite.Db, account: str, limit: u64, now_ms: u64, max_cr
                 },
                 .Some(cp) => {
                     let .Some(verb) = intent_verb_of(r.verb) else { fail Fault { kind: .Storage } }
+                    if one_command && out.len() > 0 {
+                        let first = out[0]
+                        if verb != first.verb || r.dest != first.to || cp.place != first.place { continue }
+                        let .Some(validity) = imap_copy_validity(first.key, first.place, first.uid) else { break }
+                        if imap_copy_validity(cp.key, cp.place, cp.uid) != .Some(validity) { continue }
+                    }
                     if wi_dest_lost(mut db, account, verb, r.dest)? {
                         exec(mut db, "UPDATE intents SET state = 'conflict', settled_ms = ?2 WHERE id = ?1",
                             [.Int(r.id), .UInt(now_ms)])?

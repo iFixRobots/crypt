@@ -415,6 +415,7 @@ pub enum IntentOutcome {
 pub struct Moved {
     key: str = ""
     uid: u32 = 0
+    flags: Option<SyncSeen> = .None
 }
 
 /// Where an intent stands.
@@ -883,9 +884,15 @@ pub fn intents_pending(mut db: sqlite.Db, account: str, limit: u64) -> Vec<Inten
 /// with its next try number, durably, before this returns. A message's intents go one at a
 /// time and in order: none is claimed while an earlier one of the same message is unresolved.
 pub fn intents_claim(mut db: sqlite.Db, account: str, limit: u64, now_ms: u64, max_created_ms: u64) -> Vec<Intent> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    intents_claim_ready(mut db, account, limit, now_ms, max_created_ms, false)?
+}
+
+/// A nonzero cutoff keeps younger edits available for Undo. With `one_command`, claim
+/// only copies addressable by the first eligible IMAP command, in the same mailbox epoch.
+pub fn intents_claim_ready(mut db: sqlite.Db, account: str, limit: u64, now_ms: u64, cutoff_ms: u64, one_command: bool) -> Vec<Intent> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     tr_begin(mut db, true)?
     errdefer rollback_quiet(mut db)
-    let rows: Vec<Intent> = wi_claim(mut db, account, limit, now_ms, max_created_ms)?
+    let rows: Vec<Intent> = wi_claim(mut db, account, limit, now_ms, cutoff_ms, one_command)?
     tr_commit(mut db)?
     rows
 }

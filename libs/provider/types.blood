@@ -170,6 +170,8 @@ pub struct TargetResult {
     outcome: Outcome
     /// The message's new key after a move, when the provider said it.
     replacement: Option<str> = .None
+    /// Flags fetched for this source UID immediately before a confirmed move.
+    moved_from: Option<ImapSeen> = .None
 }
 
 /// The SMTP envelope (or its Gmail equivalent), separate from the message's own header fields:

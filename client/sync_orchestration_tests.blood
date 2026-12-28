@@ -44,20 +44,24 @@ test "kc_classify_refresh_err and idle_stop_for distinguish transient from perma
     assert idle_stop_for(.Offline) == IdleStop.Retry
 }
 
-test "autosync_set_idle_active preserves active paused catch-up timer" {
+test "autosync_set_idle_active nudges on new IDLE session and caps fallback on disconnect" {
     let sched = AutoSync {}
     let now: u64 = 100_000
     let idx = pace_index(mut sched, "a")
     sched.paces[idx].last_sync_ms = 50_000
     sched.paces[idx].next_sync_ms = now + AUTOSYNC_RESUME_MS
-    autosync_set_idle_active(mut sched, "a", true, now)
-    assert sched.paces[idx].next_sync_ms == now + AUTOSYNC_RESUME_MS
+    autosync_set_idle_active(mut sched, "a", 1, true, now)
+    assert sched.paces[idx].idle_generation == 1 && sched.paces[idx].nudged && sched.paces[idx].next_sync_ms == 1
 
     let idx2 = pace_index(mut sched, "b")
     sched.paces[idx2].last_sync_ms = 50_000
-    sched.paces[idx2].next_sync_ms = now + 60_000
-    autosync_set_idle_active(mut sched, "b", true, now)
-    assert sched.paces[idx2].next_sync_ms == now + AUTOSYNC_IDLE_FALLBACK_MS
+    sched.paces[idx2].next_sync_ms = now + AUTOSYNC_IDLE_FALLBACK_MS
+    autosync_set_idle_active(mut sched, "b", 2, true, now)
+    sched.paces[idx2].next_sync_ms = now + AUTOSYNC_IDLE_FALLBACK_MS
+    autosync_set_idle_active(mut sched, "b", 1, false, now)
+    assert sched.paces[idx2].idle_generation == 2 && sched.paces[idx2].next_sync_ms == now + AUTOSYNC_IDLE_FALLBACK_MS
+    autosync_set_idle_active(mut sched, "b", 2, false, now)
+    assert sched.paces[idx2].idle_generation == 0 && sched.paces[idx2].next_sync_ms == now + sched.interval_ms
 }
 
 test "intents_ripe_summary excludes blocked queued intents and intents_claim honors max_created_ms" {

@@ -1,0 +1,559 @@
+namespace crypt
+
+/// The mailbox owner is the sole producer of jobs. Only one slot can own
+/// an account, from the SQLite snapshot or durable claim through settlement.
+struct ImapPool {
+    enabled: bool
+    a: std.sync.Channel<ImapJob>
+    b: std.sync.Channel<ImapJob>
+    c: std.sync.Channel<ImapJob>
+    done: std.sync.Channel<ImapResult>
+}
+
+enum ImapJob {
+    Prepare { login: SignIn }
+    Write { login: SignIn, ops: Vec<post.Intent> }
+    Read { login: SignIn, checkpoint: str, known: Vec<provider.ImapSeen>, filed: ImapFiled }
+    Release
+}
+
+@derive(Copy, Eq)
+enum ImapUse { Prepare, Read, Filed, Write }
+
+struct ImapFiled {
+    folders: Vec<post.FiledFolder> = []
+    next: post.FiledCursor = post.FiledCursor {}
+    due: bool = false
+}
+
+struct ImapPage {
+    places: Vec<post.Place>
+    batch: post.SyncBatch
+}
+
+enum ImapResult {
+    Prepared { account: str, ready: bool, refused_login: bool }
+    Applied { account: str, ops: Vec<post.Intent>, answer: ImapAnswer, ready: bool }
+    Pulled { account: str, checkpoint: str, page: Result<ImapPage, PullTrouble>, checking: bool }
+    Filed { account: str, changes: Vec<post.FiledFolder>, next: post.FiledCursor }
+}
+
+const IMAP_STANDBY_MS: u64 = AUTOSYNC_UNDO_GRACE_MS + 2_000
+
+fn ImapPool.new(enabled: bool) -> ImapPool {
+    // One job, possibly preceded by a release of the old link and followed
+    // by a stop request for this job. No second job until its result arrives.
+    ImapPool {
+        enabled,
+        a: std.sync.Channel.new<ImapJob>(3),
+        b: std.sync.Channel.new<ImapJob>(3),
+        c: std.sync.Channel.new<ImapJob>(3),
+        done: std.sync.Channel.new<ImapResult>(6)
+    }
+}
+
+fn ImapPool.close(pool: ImapPool) {
+    pool.a.close()
+    pool.b.close()
+    pool.c.close()
+    pool.done.close()
+}
+
+fn ImapPool.release(move pool: ImapPool) {
+    let ImapPool { a, b, c, done, .. } = move pool
+    let _ = std.sync.Channel.into_vec(move a)
+    let _ = std.sync.Channel.into_vec(move b)
+    let _ = std.sync.Channel.into_vec(move c)
+    let _ = std.sync.Channel.into_vec(move done)
+}
+
+fn imap_free_slot(sched: AutoSync, pull: bool) -> u64 {
+    let slot: u64 = 0
+    let empty: u64 = 0
+    let free: u64 = 0
+    for n in 1..4u64 {
+        let busy = false
+        let parked = false
+        for p in sched.paces {
+            if p.imap_slot == n { busy = true; break }
+            if p.standby_slot == n { parked = true }
+        }
+        if !busy {
+            free += 1
+            slot = n
+            if !parked { empty = n }
+        }
+    }
+    // A long listing must leave room for a user edit in a different mailbox.
+    if pull && free < 2 { 0 } else if empty != 0 { empty } else { slot }
+}
+
+priv fn imap_send(pool: ImapPool, slot: u64, move job: ImapJob) -> bool {
+    let sent = match slot {
+        1 => pool.a.try_send(move job)
+        2 => pool.b.try_send(move job)
+        3 => pool.c.try_send(move job)
+        _ => return false
+    }
+    sent is .Ok(_)
+}
+
+fn imap_start(pool: ImapPool, mut sched: AutoSync, account: str, slot: u64, move job: ImapJob) -> bool {
+    let i = pace_index(mut sched, account)
+    let own = sched.paces[i].standby_slot
+    let chosen = if own != 0 && job is .Write { .. } { own } else { slot }
+    let purpose: ImapUse = match job {
+        .Read { .. } => .Read
+        .Prepare { .. } => .Prepare
+        .Write { .. } => .Write
+        .Release => return false
+    }
+    if !imap_send(pool, chosen, move job) { return false }
+    for k in 0..sched.paces.len() {
+        if sched.paces[k].standby_slot == chosen { sched.paces[k].standby_slot = 0 }
+    }
+    sched.paces[i].imap_slot = chosen
+    sched.paces[i].imap_use = purpose
+    sched.paces[i].imap_paused = false
+    true
+}
+
+/// Only use spare capacity for setup. A parked link can always be taken by
+/// actual work, but two accounts waiting for Undo must not evict one another.
+fn imap_setup_slot(sched: AutoSync) -> u64 {
+    if !sched.desktop_imap { return 0 }
+    let slot = imap_free_slot(sched, true)
+    for p in sched.paces { if p.standby_slot == slot { return 0 } }
+    slot
+}
+
+fn imap_can_prepare(sched: AutoSync, login: SignIn, due: u64, now: u64) -> bool {
+    if login.kind != "imap" || due <= now || due > now + AUTOSYNC_UNDO_GRACE_MS || login.secret == "" ||
+        (login.expires_ms != 0 && login.expires_ms <= due + AUTOSYNC_REFRESH_MARGIN_MS) { return false }
+    if pace_find(sched, login.account) is .Some(p) {
+        if p.imap_slot != 0 || p.standby_slot != 0 || p.prepared_due == due || p.next_flush_ms > now { return false }
+    }
+    true
+}
+
+fn imap_prepare_one(mut db: sqlite.Db, logins: Vec<SignIn>, mut sched: AutoSync, pool: ImapPool, now: u64)
+    needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError } {
+    let slot = imap_setup_slot(sched)
+    if slot == 0 { return }
+    for offset in 0..logins.len() {
+        let i = (sched.flush_cursor + offset) % logins.len()
+        if !logins[i].write || logins[i].kind != "imap" { continue }
+        let account = logins[i].account.clone()
+        let due = next_change_ms(mut db, account)?
+        if !imap_can_prepare(sched, logins[i], due, now) || account_blocked_trouble(mut db, account)? ||
+            !post.transfer_rights(mut db, account)?.write { continue }
+        let idx = pace_index(mut sched, account)
+        sched.paces[idx].prepared_due = due
+        if first_sync_open(mut db, logins[i])? { continue }
+        let login = logins[i].clone()
+        try { register_login(mut db, login, false)? } catch {
+            post.Fault { .. } => continue
+            _ => ?
+        }
+        login.smtp_secret = ""
+        if imap_start(pool, mut sched, account, slot, .Prepare { login }) { return }
+    }
+}
+
+fn imap_release_unused(mut db: sqlite.Db, mut sched: AutoSync, pool: ImapPool, wait: Option<str>, path: post.PathState)
+    needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError } {
+    let offline = path.offline() || !sched.enabled
+    let now = wall_ms()
+    for i in 0..sched.paces.len() {
+        let busy = sched.paces[i].imap_slot
+        if busy != 0 && !sched.paces[i].imap_paused {
+            let purpose = sched.paces[i].imap_use
+            let account = sched.paces[i].account.clone()
+            let interrupted = purpose != .Write && (path.limited() ||
+                (wait is .Some(target) && (target == "" || target == account)))
+            let pending = purpose != .Write && !offline && !interrupted &&
+                next_change_ms(mut db, account)? != 0 && post.transfer_rights(mut db, account)?.write
+            let yield_to_write = (purpose == .Read || purpose == .Filed) && pending && sched.paces[i].next_flush_ms <= now
+            let arrival = purpose == .Filed && sched.paces[i].nudged
+            if offline || interrupted || yield_to_write || arrival || (purpose == .Prepare && !pending) {
+                sched.paces[i].imap_paused = imap_send(pool, busy, .Release)
+            }
+        }
+        let slot = sched.paces[i].standby_slot
+        if slot == 0 { continue }
+        let account = sched.paces[i].account.clone()
+        if offline || path.limited() || (wait is .Some(target) && (target == "" || target == account)) ||
+            now >= sched.paces[i].standby_until || next_change_ms(mut db, account)? == 0 {
+            let _ = imap_send(pool, slot, .Release)
+            sched.paces[i].standby_slot = 0
+        }
+    }
+}
+
+priv fn imap_connect_job(login: SignIn, jobs: std.sync.Channel<ImapJob>, commands: std.sync.Channel<Work>) -> provider.ImapLink
+    needs { provider.MailWire, std.sys.Clock } fails { provider.ProviderError } {
+    let server = provider.MailServer { host: login.host.clone(), port: login.port }
+    let auth = login_auth(login.username, login.secret, login.oauth)
+    let until = imap_expiry(login)
+    provider.imap_open_while(server, auth, autosync_wire_limits(), provider.ImapLimits {},
+        |now: u64| -> bool { imap_continue(until, jobs, commands, now) })?
+}
+
+priv fn imap_notify(done: std.sync.Channel<ImapResult>, commands: std.sync.Channel<Work>, move result: ImapResult) -> bool {
+    if done.send(move result) is .Err(_) { return false }
+    // A full command queue already wakes the owner. It drains replies before each command.
+    let _ = commands.try_send(.ImapReady)
+    true
+}
+
+priv fn imap_session_live(login: SignIn) -> bool needs { std.sys.Clock } {
+    (login.expires_ms == 0 || wall_ms() < login.expires_ms) &&
+        (login.expires_ns == 0 || std.sys.Clock.now() < login.expires_ns)
+}
+
+priv fn imap_same_login(a: SignIn, b: SignIn) -> bool {
+    a.account == b.account && a.host == b.host && a.port == b.port && a.username == b.username &&
+        a.address == b.address && a.oauth == b.oauth && a.secret == b.secret && a.window_ticket == b.window_ticket &&
+        a.expires_ms == b.expires_ms && a.expires_ns == b.expires_ns && a.write == b.write && a.send == b.send &&
+        a.folder == b.folder
+}
+
+priv fn imap_write_result(account: str, move ops: Vec<post.Intent>, move answer: ImapAnswer, ready: bool) -> ImapResult {
+    if ops.len() == 0 { return .Prepared { account: account.clone(), ready, refused_login: answer.refused_login } }
+    .Applied { account: account.clone(), ops, answer, ready }
+}
+
+priv fn imap_permitted(login: SignIn, jobs: std.sync.Channel<ImapJob>, commands: std.sync.Channel<Work>) -> bool
+    needs { std.sys.Clock } {
+    !commands.is_closed() && jobs.len() == 0 && imap_session_live(login)
+}
+
+priv fn imap_expiry(login: SignIn) -> u64 needs { std.sys.Clock } {
+    let by = if login.expires_ns != 0 { login.expires_ns } else { std.u64.MAX }
+    if login.expires_ms == 0 { return by }
+    let ticks = std.sys.Clock.now()
+    let now = wall_ms()
+    if login.expires_ms <= now { return 0 }
+    std.num.min<u64>(by, provider.wire_deadline(ticks, login.expires_ms - now))
+}
+
+priv fn imap_continue(until: u64, jobs: std.sync.Channel<ImapJob>, commands: std.sync.Channel<Work>, now: u64) -> bool {
+    !commands.is_closed() && !jobs.is_closed() && jobs.len() == 0 && now < until
+}
+
+priv fn imap_command(mut link: provider.ImapLink, ops: Vec<post.Intent>, login: SignIn,
+                     jobs: std.sync.Channel<ImapJob>, commands: std.sync.Channel<Work>) -> ImapAnswer
+    needs { provider.MailWire, std.sys.Clock } {
+    try {
+        let flow = imap_plan(ops)?
+        let until = imap_expiry(login)
+        let answers = link.apply_while(mut flow, |now: u64| -> bool { imap_continue(until, jobs, commands, now) })?
+        ImapAnswer { answers }
+    } catch { err => imap_failure(err) }
+}
+
+/// Preparation carries no targets. The owner must still check rights, Undo
+/// deadlines and ordering and durably claim each successive UID command.
+priv fn imap_write_job(login: SignIn, mut batch: Vec<post.Intent>, jobs: std.sync.Channel<ImapJob>,
+                       done: std.sync.Channel<ImapResult>, commands: std.sync.Channel<Work>) -> Option<ImapJob>
+    needs { provider.MailWire, std.sys.Clock } {
+    let link = try {
+        if !imap_permitted(login, jobs, commands) { fail provider.ProviderError.Offline }
+        imap_connect_job(login, jobs, commands)?
+    } catch {
+        err => {
+            let answer = ImapAnswer { failed: .Some(.NotSent), refused_login: err is .Authorization }
+            let _ = imap_notify(done, commands, imap_write_result(login.account, std.mem.replace(mut batch, []), move answer, false))
+            return .None
+        }
+    }
+    defer provider.ImapLink.close(move link)
+    let reused = false
+    loop {
+        let answer = if !imap_permitted(login, jobs, commands) { ImapAnswer { failed: .Some(.NotSent) } }
+            else if batch.len() == 0 { ImapAnswer {} }
+            else { imap_command(mut link, batch, login, jobs, commands) }
+        if reused && !link.alive() && answer.failed is .Some(.NotSent) && !answer.refused_login &&
+            imap_permitted(login, jobs, commands) {
+            return .Some(.Write { login: login.clone(), ops: std.mem.replace(mut batch, []) })
+        }
+        let ready = answer.failed is .None && link.alive()
+        let result = imap_write_result(login.account, std.mem.replace(mut batch, []), move answer, ready)
+        if !imap_notify(done, commands, move result) || !ready { return .None }
+        let by = std.sys.Clock.now() + IMAP_STANDBY_MS * 1_000_000
+        while jobs.len() == 0 {
+            if commands.is_closed() || jobs.is_closed() || std.sys.Clock.now() >= by || !imap_session_live(login) { return .None }
+            std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
+        }
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return .None }
+        if !(job is .Write { login: next, .. } && next.write && imap_same_login(login, next)) { return .Some(move job) }
+        let .Write { ops: fresh, .. } = move job else { return .None }
+        std.mem.swap(mut batch, mut fresh)
+        reused = true
+    }
+}
+
+/// An established mailbox needs only a delta. Leave its old checkpoint in
+/// place if this chunk fills up. The next listing includes the stored UIDs.
+priv fn imap_read_page(mut link: provider.ImapLink, login: SignIn, checkpoint: str, known: Vec<provider.ImapSeen>,
+                       jobs: std.sync.Channel<ImapJob>, commands: std.sync.Channel<Work>)
+    -> ImapPage needs { provider.MailWire, std.sys.Clock } fails { provider.ProviderError } {
+    let (places, selected, name) = imap_places(link, login)?
+    if selected != login_place(login) { fail .InvalidCheckpoint }
+    if !imap_permitted(login, jobs, commands) { fail .Offline }
+    let until = imap_expiry(login)
+    let pulled = link.sync_while(name, selected, checkpoint, known,
+        |now: u64| -> bool { imap_continue(until, jobs, commands, now) })?
+    if pulled.reset || pulled.validity == 0 { fail .InvalidCheckpoint }
+    let place = provider.ImapPlace { key: selected.clone(), mailbox: name, validity: pulled.validity }
+    let batch = post.SyncBatch { account: login.account.clone(), place: selected, validity: pulled.validity }
+    let size: u64 = 0
+    let fetched: u64 = 0
+    let start = std.sys.Clock.now()
+    for change in pull_imap_newest_first(pulled.page.changes) {
+        match change {
+            .Present { key, .. } => {
+                if !imap_permitted(login, jobs, commands) { fail .Offline }
+                if fetched >= AUTOSYNC_PULL_CHUNK || size >= AUTOSYNC_PULL_CHUNK_BYTES ||
+                    (fetched != 0 && std.sys.Clock.now() - start >= 2_000_000_000) {
+                    return ImapPage { places, batch }
+                }
+                let item = imap_item_while(mut link, place, key, mut size,
+                    |now: u64| -> bool { imap_continue(until, jobs, commands, now) })?
+                batch.items.push(move item)
+                fetched += 1
+            }
+            .Flags { key, unread, starred } => batch.items.push(.Flags { key: key.clone(), unread, starred })
+            .Removed { key } => batch.items.push(.Removed(key.clone()))
+            _ => fail .Protocol
+        }
+    }
+    batch.end = pull_end(pulled.page.end)
+    ImapPage { places, batch }
+}
+
+/// Publish the Inbox before using the same link to check a bounded set of
+/// filed UIDs. A slow or unavailable destination cannot fail the Inbox pull.
+priv fn imap_read_job(login: SignIn, checkpoint: str, known: Vec<provider.ImapSeen>, move filed: ImapFiled,
+                      jobs: std.sync.Channel<ImapJob>, done: std.sync.Channel<ImapResult>, commands: std.sync.Channel<Work>)
+    -> bool needs { provider.MailWire, std.sys.Clock } fails { provider.ProviderError } {
+    if !imap_permitted(login, jobs, commands) { fail .Offline }
+    let link = imap_connect_job(login, jobs, commands)?
+    defer provider.ImapLink.close(move link)
+    let page = imap_read_page(mut link, login, checkpoint, known, jobs, commands)?
+    let checking = filed.due && page.batch.end is .Complete(_)
+    if !imap_notify(done, commands, .Pulled { account: login.account.clone(), checkpoint: checkpoint.clone(), page: .Ok(move page), checking }) {
+        return false
+    }
+    if !checking { return true }
+    let ImapFiled { folders, next, .. } = move filed
+    let changes: Vec<post.FiledFolder> = []
+    let until = imap_expiry(login)
+    for folder in move folders {
+        if !imap_permitted(login, jobs, commands) || !link.alive() { break }
+        let place = provider.ImapPlace { mailbox: folder.remote.clone(), key: folder.place.clone(), validity: folder.validity }
+        let uids: Vec<u32> = []
+        for row in folder.flags { uids.push(row.uid) }
+        let rows = try {
+            link.peek_while(place, uids, |now: u64| -> bool { imap_continue(until, jobs, commands, now) })?
+        } catch { _ => continue }
+        let delta: Vec<post.SyncSeen> = []
+        for seen in rows {
+            for row in folder.flags {
+                if row.uid == seen.uid && (row.unread != seen.unread || row.starred != seen.starred) {
+                    delta.push(post.SyncSeen { uid: seen.uid, unread: seen.unread, starred: seen.starred })
+                }
+            }
+        }
+        if delta.len() > 0 {
+            folder.flags = move delta
+            changes.push(move folder)
+        }
+    }
+    imap_notify(done, commands, .Filed { account: login.account.clone(), changes, next })
+}
+
+fn imap_worker(jobs: std.sync.Channel<ImapJob>, done: std.sync.Channel<ImapResult>, commands: std.sync.Channel<Work>)
+    needs { provider.MailWire, std.sys.Clock } {
+    let pending: Option<ImapJob> = .None
+    loop {
+        let queued = std.mem.replace(mut pending, .None)
+        let job = match move queued {
+            .Some(j) => j
+            .None => try { jobs.recv()? } catch { std.sync.ChannelClosed {} => break }
+        }
+        match move job {
+            .Release => ()
+            .Prepare { login } => {
+                let empty: Vec<post.Intent> = []
+                pending = imap_write_job(login, mut empty, jobs, done, commands)
+            }
+            .Write { login, ops } => {
+                pending = imap_write_job(login, mut ops, jobs, done, commands)
+            }
+            .Read { login, checkpoint, known, filed } => {
+                let ok = try {
+                    imap_read_job(login, checkpoint, known, move filed, jobs, done, commands)?
+                } catch {
+                    e => imap_notify(done, commands, .Pulled { account: login.account.clone(), checkpoint,
+                        page: .Err(pull_err_trouble(e)), checking: false })
+                }
+                if !ok { break }
+            }
+        }
+    }
+}
+
+priv fn imap_apply_page(mut db: sqlite.Db, login: SignIn, checkpoint: str, move page: ImapPage, now: u64) -> bool
+    needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
+    let ImapPage { places, batch } = move page
+    let progress = post.sync_progress(mut db, login.account, batch.place)?
+    if progress.resetting || progress.checkpoint != checkpoint || progress.validity != batch.validity { fail post.stale() }
+    let res = Transfer {}
+    res.labels = post.sync_places(mut db, login.account, places, false, now)?
+    let items = std.mem.replace(mut batch.items, [])
+    for item in move items {
+        if item is .Flags { key, .. } && post.copy_cid(mut db, login.account, key)? is .None { continue }
+        batch.items.push(move item)
+    }
+    pull_items(mut db, batch, mut res)?
+    if res.complete { post.transfer_options(mut db, login.account, login.send, login.write)? }
+    post.sync_outcome(mut db, login.account, "", now)?
+    !res.complete
+}
+
+fn imap_in_use(sched: AutoSync) -> bool {
+    for p in sched.paces { if p.imap_slot != 0 || p.standby_slot != 0 { return true } }
+    false
+}
+
+fn imap_pending(sched: AutoSync, account: str) -> bool {
+    for p in sched.paces {
+        if p.imap_slot != 0 && (account == "" || account == p.account) { return true }
+    }
+    false
+}
+
+/// Wait for the affected account only. An empty account means a global
+/// operation, such as a server search that can import hits from every inbox.
+priv fn imap_command_barrier(json: str) -> Option<str> {
+    let scan = std.json.Cursor.new(json)
+    let .Some(f) = (scan.next_field() ?? .None) else { return .None }
+    if f.key_eq("SearchServer") || f.key_eq("RunSendCheck") { return .Some("") }
+    if !(f.key_eq("Remove") || f.key_eq("RemoveAccount") || f.key_eq("SignOut") || f.key_eq("DisableGoogleWrites") ||
+        f.key_eq("RequestKeychainAccess") || f.key_eq("AdoptClientNow") || f.key_eq("SetMailboxRole") ||
+        f.key_eq("ConfigureImapWrites") || f.key_eq("CleanDrafts") || f.key_eq("TestSmtp") ||
+        kc_command_is_read(json)) { return .None }
+    let c = post.as_variant(json_value(json)) ?? return .Some("")
+    if c.value is .Str { value } { return .Some(value.clone()) }
+    .Some(word(c.value, "account"))
+}
+
+fn imap_barrier(work: Work, scheduled_check: bool) -> Option<str> {
+    match work {
+        .SignInImap { .. } | .SignInGoogle { .. } | .SignInMicrosoft { .. } | .Import { .. } => .Some("")
+        .FolderRead { account, .. } | .UploadDraft { account, .. } | .InitialPull { account } => .Some(account.clone())
+        .Release { pick } => .Some(pick.account.clone())
+        .MailboxChanges { ask } => if ask.choice == ChangeChoice.Review { .None } else { .Some(ask.account.clone()) }
+        .DesktopCheck { .. } => if scheduled_check { .None } else { .Some("") }
+        .Command { json } => imap_command_barrier(json)
+        .ServiceAsk { ask } => if ask.resume != 0 { .Some("") } else { imap_command_barrier(ask.command) }
+        _ => .None
+    }
+}
+
+fn imap_drain(mut db: sqlite.Db, logins: Vec<SignIn>, mut sched: AutoSync, pool: ImapPool, wait: Option<str>, closing: bool) -> bool
+    needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError } {
+    let changed = false
+    while pool.done.len() != 0 || (wait is .Some(target) && imap_pending(sched, target)) {
+        let result = try { pool.done.recv()? } catch { std.sync.ChannelClosed {} => break }
+        let now = wall_ms()
+        let rev = post.revision(mut db)?
+        match move result {
+            .Prepared { account, ready, refused_login } => {
+                let idx = pace_index(mut sched, account)
+                if ready && !closing && !sched.paces[idx].imap_paused {
+                    sched.paces[idx].standby_slot = sched.paces[idx].imap_slot
+                    sched.paces[idx].standby_until = now + IMAP_STANDBY_MS
+                }
+                sched.paces[idx].imap_slot = 0
+                if refused_login && !closing {
+                    post.sign_in_refused(mut db, account, now)?
+                    changed = true
+                }
+            }
+            .Applied { account, ops, answer, ready } => {
+                let idx = pace_index(mut sched, account)
+                if ready && !closing && !sched.paces[idx].imap_paused {
+                    sched.paces[idx].standby_slot = sched.paces[idx].imap_slot
+                    sched.paces[idx].standby_until = now + IMAP_STANDBY_MS
+                }
+                sched.paces[idx].imap_slot = 0
+                let res = Transfer {}
+                try {
+                    settle_imap(mut db, ops, answer, mut res)?
+                } catch {
+                    post.Fault { .. } => res.unresolved += 1
+                    _ => ?
+                }
+                if answer.refused_login && !closing { post.sign_in_refused(mut db, account, now)? }
+                if res.unresolved == 0 || (sched.paces[idx].imap_paused && answer.failed is .Some(.NotSent)) {
+                    record_flush_ok(mut sched, account)
+                }
+                else { record_flush_failure(mut sched, account, now) }
+                changed = true
+            }
+            .Filed { account, changes, next } => {
+                let idx = pace_index(mut sched, account)
+                sched.paces[idx].imap_slot = 0
+                if closing || sched.paces[idx].imap_paused { continue }
+                sched.paces[idx].last_filed_ms = now
+                sched.paces[idx].filed_after = move next
+                try { post.sync_filed_flags(mut db, account, changes)? } catch {
+                    post.Fault { .. } => ()
+                    _ => ?
+                }
+            }
+            .Pulled { account, checkpoint, page, checking } => {
+                let idx = pace_index(mut sched, account)
+                if checking { sched.paces[idx].imap_use = .Filed }
+                else { sched.paces[idx].imap_slot = 0 }
+                if closing { continue }
+                if sched.paces[idx].imap_paused {
+                    pull_record_paused(mut sched, account, now)
+                    continue
+                }
+                let accepted = false
+                for login in logins {
+                    if login.account != account || login.kind != "imap" { continue }
+                    let err_trouble: Option<PullTrouble> = .None
+                    match move page {
+                        .Ok(data) => {
+                            try {
+                                let more = imap_apply_page(mut db, login, checkpoint, move data, now)?
+                                pull_record_ok(mut sched, account, "imap", false, more, now)
+                                accepted = true
+                            } catch {
+                                post.Fault { .. } => err_trouble = .Some(PullTrouble { kind: "Other", reason: "localSyncError" })
+                                _ => ?
+                            }
+                        }
+                        .Err(t) => err_trouble = .Some(t)
+                    }
+                    if err_trouble is .Some(trouble) {
+                        pull_outcome(mut db, account, trouble, now)?
+                        pull_record_err(mut sched, account, now)
+                        changed = true
+                    }
+                    break
+                }
+                if checking && !accepted {
+                    sched.paces[idx].imap_paused = true
+                    let _ = imap_send(pool, sched.paces[idx].imap_slot, .Release)
+                }
+            }
+        }
+        if post.revision(mut db)? != rev { changed = true }
+    }
+    changed
+}

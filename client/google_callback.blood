@@ -47,7 +47,7 @@ fn google_wait(listener: std.os.Fd, mut attempt: provider.ConsentAttempt, rx: st
     defer { for i in 0..peers.len() { peers[i].head.zeroize() } }
     loop {
         match rx.try_recv() {
-            .Err(.Empty) => ()
+            .Err(.Empty) | .Ok(.ImapReady) => ()
             .Ok(.ServiceAsk { .. }) => {
                 let _ = svc_replies.send(depot.Reply { result: "{\"err\":\"Busy\"}", wake_at: 0 })
             }

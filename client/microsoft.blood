@@ -84,6 +84,7 @@ priv fn microsoft_browser(listener: std.os.Fd, mut attempt: provider.MsAttempt, 
     while waiting {
         let answer = try { rx.recv()? } catch { std.sync.ChannelClosed {} => return "Cancelled" }
         match move answer {
+            .ImapReady => continue
             .MicrosoftDecision { ticket: t, accept } => {
                 decision = if t == ticket && accept { "" } else { "Cancelled" }
                 waiting = false

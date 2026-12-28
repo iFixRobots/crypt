@@ -33,23 +33,33 @@ pub struct AccountPace {
     account: str
     last_sync_ms: u64 = 0
     last_meta_ms: u64 = 0
+    last_filed_ms: u64 = 0
+    filed_after: post.FiledCursor = post.FiledCursor {}
     next_sync_ms: u64 = 0
     next_send_ms: u64 = 0
     next_flush_ms: u64 = 0
+    imap_slot: u64 = 0
+    imap_use: ImapUse = .Write
+    imap_paused: bool = false
+    standby_slot: u64 = 0
+    standby_until: u64 = 0
+    prepared_due: u64 = 0
     failures: u32 = 0
     send_failures: u32 = 0
     flush_failures: u32 = 0
-    idle_active: bool = false
+    idle_generation: u64 = 0
     nudged: bool = false
     allow_reset: bool = false
 }
 
 pub struct AutoSync {
     enabled: bool = true
+    desktop_imap: bool = false
     interval_ms: u64 = AUTOSYNC_INTERVAL_MS
     started_ms: u64 = 0
     cursor: u64 = 0
     pending_wake: u64 = 0
+    flush_cursor: u64 = 0
     paces: Vec<AccountPace> = []
 }
 
@@ -118,13 +128,21 @@ fn pace_find(sched: AutoSync, account: str) -> Option<AccountPace> {
                 account: p.account.clone(),
                 last_sync_ms: p.last_sync_ms,
                 last_meta_ms: p.last_meta_ms,
+                last_filed_ms: p.last_filed_ms,
+                filed_after: p.filed_after.clone(),
                 next_sync_ms: p.next_sync_ms,
                 next_send_ms: p.next_send_ms,
                 next_flush_ms: p.next_flush_ms,
+                imap_slot: p.imap_slot,
+                imap_use: p.imap_use,
+                imap_paused: p.imap_paused,
+                standby_slot: p.standby_slot,
+                standby_until: p.standby_until,
+                prepared_due: p.prepared_due,
                 failures: p.failures,
                 send_failures: p.send_failures,
                 flush_failures: p.flush_failures,
-                idle_active: p.idle_active,
+                idle_generation: p.idle_generation,
                 nudged: p.nudged,
             })
         }
@@ -159,20 +177,20 @@ pub fn autosync_next_sync_ms(sched: AutoSync, account: str) -> u64 {
     sync_due_at(sched, account)
 }
 
-/// Record whether `account` currently has a live IMAP IDLE watcher. Dropping from active to
-/// inactive pulls a 5-minute fallback deadline back inside the normal 60-second poll window.
-pub fn autosync_set_idle_active(mut sched: AutoSync, account: str, active: bool, now_ms: u64) {
+/// A new IDLE session only announces future changes. Catch up across the gap before
+/// switching to the longer fallback interval on the next successful pull.
+pub fn autosync_set_idle_active(mut sched: AutoSync, account: str, generation: u64, active: bool, now_ms: u64) {
     if account == "" { return }
     let idx = pace_index(mut sched, account)
-    let was = sched.paces[idx].idle_active
-    sched.paces[idx].idle_active = active
-    if was && !active && sched.paces[idx].failures == 0 {
+    if !active && sched.paces[idx].idle_generation != generation { return }
+    sched.paces[idx].idle_generation = if active { generation } else { 0 }
+    if sched.paces[idx].failures != 0 { return }
+    if !active {
         let cap = now_ms + sched.interval_ms
         if sched.paces[idx].next_sync_ms > cap { sched.paces[idx].next_sync_ms = cap }
-    } else if !was && active && sched.paces[idx].failures == 0 && !sched.paces[idx].nudged &&
-        sched.paces[idx].last_sync_ms != 0 {
-        let cur = sched.paces[idx].next_sync_ms
-        if cur == 0 || cur > now_ms + AUTOSYNC_RESUME_MS { sched.paces[idx].next_sync_ms = now_ms + AUTOSYNC_IDLE_FALLBACK_MS }
+    } else if sched.paces[idx].last_sync_ms != 0 ||
+            (sched.paces[idx].imap_slot != 0 && sched.paces[idx].imap_use == .Read) {
+        autosync_nudge(mut sched, account)
     }
 }
 
@@ -191,6 +209,7 @@ pub fn autosync_reset_backoff(mut sched: AutoSync, account: str) {
             sched.paces[i].send_failures = 0
             sched.paces[i].flush_failures = 0
             sched.paces[i].last_meta_ms = 0
+            sched.paces[i].last_filed_ms = 0
             sched.paces[i].next_sync_ms = 0
             sched.paces[i].next_send_ms = 0
             sched.paces[i].next_flush_ms = 0
@@ -269,6 +288,7 @@ pub fn autosync_nudge_ready(mut sched: AutoSync, logins: Vec<SignIn>, now_ms: u6
 pub fn autosync_other_due(logins: Vec<SignIn>, sched: AutoSync, current: str, now_ms: u64) -> bool {
     for login in logins {
         if login.account == current { continue }
+        if pace_find(sched, login.account) is .Some(p) && p.imap_slot != 0 { continue }
         if pace_find(sched, login.account) is .Some(p) && p.nudged { return true }
         if sync_due_at(sched, login.account) <= now_ms { return true }
     }
@@ -460,15 +480,11 @@ priv fn has_due_outbox(mut db: sqlite.Db, account: str, now_ms: u64) -> bool
         LIMIT 1", [.Text(account.clone()), .UInt(now_ms)])?
 }
 
-/// Count ripe queued intents older than the 10s Undo grace period (mass-trash ops with >50
-/// queued trash/move-to-trash intents are excluded per-op inside `intents_ripe_summary` so
-/// unrelated intents continue syncing while the burst waits for explicit review).
-priv fn ripe_intent_count(mut db: sqlite.Db, account: str, now_ms: u64) -> u64
+priv fn next_change_ms(mut db: sqlite.Db, account: str) -> u64
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    if now_ms < AUTOSYNC_UNDO_GRACE_MS { return 0 }
-    let cutoff = now_ms - AUTOSYNC_UNDO_GRACE_MS
-    let (count, _) = post.intents_ripe_summary(mut db, account, cutoff, AUTOSYNC_CHANGE_BATCH)?
-    count
+    let oldest = post.intents_ready_since(mut db, account)? ?? return 0
+    if oldest < 0 { return 0 }
+    oldest.to_u64() + AUTOSYNC_UNDO_GRACE_MS
 }
 
 priv fn min_nonzero(a: u64, b: u64) -> u64 {
@@ -509,7 +525,7 @@ priv fn autosync_send_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
         if !logins[i].send { continue }
         let account = logins[i].account.clone()
         if account_blocked_trouble(mut db, account)? { continue }
-        if pace_find(sched, account) is .Some(p) && p.next_send_ms > now_ms { continue }
+        if pace_find(sched, account) is .Some(p) && (p.imap_slot != 0 || p.next_send_ms > now_ms) { continue }
         if !post.transfer_rights(mut db, account)?.queue { continue }
         if !has_due_outbox(mut db, account, now_ms)? { continue }
         let refresh = autosync_refresh(mut db, mut logins[i], profile_dir, now_ms)?
@@ -547,39 +563,53 @@ priv fn autosync_send_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
 }
 
 priv fn autosync_flush_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync,
-                           profile_dir: str, limited: bool, now_ms: u64) -> (bool, bool)
+                           profile_dir: str, limited: bool, now_ms: u64, parallel: bool) -> (bool, bool, Option<ImapJob>)
     needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError } {
-    for i in 0..logins.len() {
+    for offset in 0..logins.len() {
+        let i = (sched.flush_cursor + offset) % logins.len()
         if !logins[i].write { continue }
         let account = logins[i].account.clone()
         if account_blocked_trouble(mut db, account)? { continue }
-        if pace_find(sched, account) is .Some(p) && p.next_flush_ms > now_ms { continue }
+        if pace_find(sched, account) is .Some(p) && (p.imap_slot != 0 || p.next_flush_ms > now_ms) { continue }
         if !post.transfer_rights(mut db, account)?.write { continue }
-        let ripe = ripe_intent_count(mut db, account, now_ms)?
+        let due = next_change_ms(mut db, account)?
+        let ripe = due != 0 && due <= now_ms
         let drafts_due = if limited { false } else { post.draft_jobs_due(mut db, account, now_ms)? }
-        if ripe == 0 && !drafts_due { continue }
+        if !ripe && !drafts_due { continue }
+        sched.flush_cursor = (i + 1) % logins.len()
         let refresh = autosync_refresh(mut db, mut logins[i], profile_dir, now_ms)?
-        if refresh != RefreshState.Ready { record_flush_failure(mut sched, account, now_ms); return (true, refresh == RefreshState.Revoked) }
+        if refresh != RefreshState.Ready {
+            record_flush_failure(mut sched, account, now_ms)
+            return (true, refresh == RefreshState.Revoked, .None)
+        }
+        if !logins[i].write { continue }
         let login = logins[i].clone()
         let rev = post.revision(mut db)?
         let cutoff = if now_ms > AUTOSYNC_UNDO_GRACE_MS { now_ms - AUTOSYNC_UNDO_GRACE_MS } else { 1u64 }
-        let res = Transfer { change_limit: ripe, intent_cutoff_ms: cutoff }
+        let res = Transfer { change_limit: AUTOSYNC_CHANGE_BATCH,
+            change_cutoff_ms: if ripe { cutoff } else { 0 } }
         let ok = try {
             register_login(mut db, login, false)?
+            if parallel && ripe && login.kind == "imap" {
+                let ops = post.intents_claim_ready(mut db, account, AUTOSYNC_CHANGE_BATCH, wall_ms(), res.change_cutoff_ms, true)?
+                if ops.len() == 0 { return (true, true, .None) }
+                login.smtp_secret = ""
+                return (true, false, .Some(ImapJob.Write { login, ops }))
+            }
             if login.kind == "gmail" {
                 let link = provider.gmail_open(provider.GMAIL_API, autosync_wire_limits())?
                 defer provider.GmailLink.close(move link)
                 let profile = link.profile(login.secret)?
                 if !profile.address.eq_ignore_ascii_case(login.address) { fail provider.ProviderError.Authorization }
-                if ripe > 0 { apply_google(mut db, mut link, login, mut res)? }
+                if ripe { apply_google(mut db, mut link, login, mut res)? }
                 if drafts_due && res.unresolved == 0 { flush_google_drafts(mut db, mut link, login, mut res, .All)? }
             } else {
                 let server = provider.MailServer { host: login.host.clone(), port: login.port }
                 let auth = login_auth(login.username, login.secret, login.oauth)
                 let link = provider.imap_open(server, auth, autosync_wire_limits(), provider.ImapLimits {})?
                 defer provider.ImapLink.close(move link)
-                if ripe > 0 { apply_imap(mut db, mut link, login, mut res)? }
+                if ripe { apply_imap(mut db, mut link, login, mut res)? }
                 if drafts_due && res.unresolved == 0 { flush_imap_drafts(mut db, mut link, login, mut res, .All)? }
             }
             true
@@ -595,9 +625,9 @@ priv fn autosync_flush_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched
         if ok && res.unresolved == 0 { record_flush_ok(mut sched, account) }
         else { record_flush_failure(mut sched, account, now_ms) }
         let changed = res.applied > 0 || res.drafts > 0 || res.unresolved > 0 || post.revision(mut db)? != rev
-        return (true, changed)
+        return (true, changed, .None)
     }
-    (false, false)
+    (false, false, .None)
 }
 
 priv fn sync_due_at(sched: AutoSync, account: str) -> u64 {
@@ -608,7 +638,7 @@ priv fn sync_due_at(sched: AutoSync, account: str) -> u64 {
 }
 
 pub fn autosync_pick_pull(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync,
-                          profile_dir: str, now_ms: u64, mut revoked: bool) -> Option<SignIn>
+                          profile_dir: str, now_ms: u64, workers_only: bool, mut revoked: bool) -> Option<SignIn>
     needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError } {
     if logins.len() == 0 { return .None }
@@ -619,10 +649,14 @@ pub fn autosync_pick_pull(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
             let i = (sched.cursor + offset) % logins.len()
             let account = logins[i].account.clone()
             let prior = pace_find(sched, account)
+            if prior is .Some(p) && p.imap_slot != 0 { continue }
             let is_nudged = if prior is .Some(p) { p.nudged } else { false }
             if want_nudge && !is_nudged { continue }
             if !want_nudge && sync_due_at(sched, account) > now_ms { continue }
+            if workers_only && (logins[i].kind != "imap" || first_sync_open(mut db, logins[i])?) { continue }
             if account_blocked_trouble(mut db, account)? { continue }
+            if logins[i].kind == "imap" && logins[i].write && post.transfer_rights(mut db, account)?.write &&
+                next_change_ms(mut db, account)? > now_ms { continue }
             let enabled = post.has_row(mut db, "SELECT 1 FROM remotes WHERE account=?1 AND enabled=1",
                 [.Text(account.clone())])?
             if !enabled {
@@ -661,7 +695,7 @@ priv fn autosync_pull_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
     needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError } {
     let revoked = false
-    let .Some(login) = autosync_pick_pull(mut db, mut logins, mut sched, profile_dir, now_ms, mut revoked)? else {
+    let .Some(login) = autosync_pick_pull(mut db, mut logins, mut sched, profile_dir, now_ms, false, mut revoked)? else {
         return (revoked, revoked)
     }
     let account = login.account.clone()
@@ -704,8 +738,13 @@ pub fn autosync_next_wake(mut db: sqlite.Db, logins: Vec<SignIn>, sched: AutoSyn
     if path.offline() { return base_due }
     let at = base_due
     let limited = path.limited()
+    let can_pull = !limited && imap_free_slot(sched, true) != 0
+    let can_flush = imap_free_slot(sched, false) != 0
+    let can_prepare = !limited && imap_setup_slot(sched) != 0
+    let dispatch = false
     for login in logins {
         let account = login.account.clone()
+        if pace_find(sched, account) is .Some(p) && p.imap_slot != 0 { continue }
         if account_blocked_trouble(mut db, account)? { continue }
         let send_wait = if pace_find(sched, account) is .Some(p) { p.next_send_ms } else { 0u64 }
         let flush_wait = if pace_find(sched, account) is .Some(p) { p.next_flush_ms } else { 0u64 }
@@ -721,24 +760,30 @@ pub fn autosync_next_wake(mut db: sqlite.Db, logins: Vec<SignIn>, sched: AutoSyn
                 at = min_nonzero(at, target)
             }
         }
-        if login.write && rights.write {
-            let (_, oldest) = post.intents_ripe_summary(mut db, account, 0, 1)?
-            if oldest is .Some(ms) && ms > 0 {
-                let ripe_at = ms + AUTOSYNC_UNDO_GRACE_MS
+        let waiting_for_undo = false
+        if can_flush && login.write && rights.write {
+            let ripe_at = next_change_ms(mut db, account)?
+            if ripe_at != 0 {
+                waiting_for_undo = login.kind == "imap" && ripe_at > now
                 let target = if flush_wait > ripe_at { flush_wait } else { ripe_at }
                 at = min_nonzero(at, target)
+                if (sched.desktop_imap && login.kind == "imap" && target <= now) ||
+                    (can_prepare && imap_can_prepare(sched, login, ripe_at, now)) { dispatch = true }
             }
         }
-        if !limited {
+        if can_pull && !waiting_for_undo {
             let disabled = post.account_exists(mut db, account)? &&
                 !post.has_row(mut db, "SELECT 1 FROM remotes WHERE account=?1 AND enabled=1", [.Text(account.clone())])?
             if !disabled {
                 let s_due = sync_due_at(sched, account)
                 at = min_nonzero(at, s_due)
+                if sched.desktop_imap && s_due <= now && login.kind == "imap" && !first_sync_open(mut db, login)? {
+                    dispatch = true
+                }
             }
         }
     }
-    if at != 0 && at <= now { now + AUTOSYNC_MIN_RETRY_MS } else { at }
+    if dispatch { now + 50 } else if at != 0 && at <= now { now + AUTOSYNC_MIN_RETRY_MS } else { at }
 }
 
 /// Run one bounded background maintenance turn on the SQLite owner:
@@ -762,7 +807,7 @@ pub fn autosync_tick(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: Auto
     let (s_try, s_chg) = autosync_send_one(mut db, mut logins, mut sched, profile_dir, now_ms)?
     if s_try { attempted = true }
     if s_chg { changed = true }
-    let (f_try, f_chg) = autosync_flush_one(mut db, mut logins, mut sched, profile_dir, limited, now_ms)?
+    let (f_try, f_chg, _) = autosync_flush_one(mut db, mut logins, mut sched, profile_dir, limited, now_ms, false)?
     if f_try { attempted = true }
     if f_chg { changed = true }
     if !limited {
@@ -778,7 +823,7 @@ pub fn autosync_tick(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: Auto
 /// synchronously so the desktop worker can interleave UI and service commands between messages.
 pub fn autosync_tick_interactive(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync,
                                  profile_dir: str, now_ms: u64, mut active: ActivePull, mut parked: ParkedPulls,
-                                 rx: std.sync.Channel<Work>) -> AutoTurn
+                                 rx: std.sync.Channel<Work>, imap: ImapPool) -> AutoTurn
     needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError } {
     if !sched.enabled || logins.len() == 0 || rx.is_closed() {
@@ -794,11 +839,34 @@ pub fn autosync_tick_interactive(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut
     let (s_try, s_chg) = autosync_send_one(mut db, mut logins, mut sched, profile_dir, now_ms)?
     if s_try { attempted = true }
     if s_chg { changed = true }
-    let (f_try, f_chg) = autosync_flush_one(mut db, mut logins, mut sched, profile_dir, limited, now_ms)?
-    if f_try { attempted = true }
-    if f_chg { changed = true }
-    if !limited && active is .None {
-        let pb = active_pull_begin(mut db, mut logins, mut sched, profile_dir, now_ms, mut active, mut parked, rx)?
+    let flushing = false
+    while !rx.is_closed() {
+        let slot = imap_free_slot(sched, false)
+        if slot == 0 { break }
+        let (f_try, f_chg, job) = autosync_flush_one(mut db, mut logins, mut sched, profile_dir, limited, now_ms, imap.enabled)?
+        if f_try { attempted = true; flushing = true }
+        if f_chg { changed = true }
+        let .Some(.Write { login, ops }) = move job else { break }
+        let account = login.account.clone()
+        if active_pull_account(active) == account { active_pull_flush_and_drop(mut db, mut active) }
+        if active_pull_account(parked.a) == account { active_pull_drop(mut parked.a) }
+        if active_pull_account(parked.b) == account { active_pull_drop(mut parked.b) }
+        if active_pull_account(parked.c) == account { active_pull_drop(mut parked.c) }
+        if !imap_start(imap, mut sched, account, slot, .Write { login, ops: ops.clone() }) {
+            let res = Transfer {}
+            try { finish_imap_group(mut db, ops, .NotSent, mut res)? } catch {
+                post.Fault { .. } => ()
+                _ => ?
+            }
+            record_flush_failure(mut sched, account, now_ms)
+            break
+        }
+    }
+    if imap.enabled && !limited && !rx.is_closed() {
+        imap_prepare_one(mut db, logins, mut sched, imap, now_ms)?
+    }
+    if !flushing && !limited && active is .None && (imap.enabled || rx.len() == 0) && imap_free_slot(sched, true) != 0 {
+        let pb = active_pull_begin(mut db, mut logins, mut sched, profile_dir, now_ms, mut active, mut parked, rx, imap)?
         if pb.attempted { attempted = true }
         if pb.changed { changed = true }
     }

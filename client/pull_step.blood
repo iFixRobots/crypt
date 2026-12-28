@@ -453,15 +453,17 @@ pub fn parked_pulls_close(move parked: ParkedPulls) needs { provider.MailWire, s
 }
 
 /// Take `account`'s pull back when its connection and listing still serve.
-priv fn active_pull_resume(mut active: ActivePull, mut parked: ParkedPulls, account: str, announced: bool, now_ms: u64) -> bool
+priv fn active_pull_resume(mut active: ActivePull, mut parked: ParkedPulls, current: SignIn, announced: bool, now_ms: u64) -> bool
     needs { provider.MailWire, std.sys.Clock } {
+    let account = current.account.clone()
     let cur = ActivePull.None
     if active_pull_account(parked.a) == account { std.mem.swap(mut cur, mut parked.a) }
     else if active_pull_account(parked.b) == account { std.mem.swap(mut cur, mut parked.b) }
     else if active_pull_account(parked.c) == account { std.mem.swap(mut cur, mut parked.c) }
     match move cur {
         .Imap { account: held, login, link, place, reset, batch, size, changes, idx, revisit, ridx, end, result, fetched, listed_ms, relist } => {
-            if link.alive() && !pull_listing_stale(listed_ms, relist || announced, now_ms) {
+            if link.alive() && imap_session_live(login) && imap_same_login(login, current) &&
+                !pull_listing_stale(listed_ms, relist || announced, now_ms) {
                 active_pull_replace(mut active, ActivePull.Imap { account: held, login, link, place, reset, batch, size, changes, idx, revisit, ridx, end, result, fetched, listed_ms, relist: relist || announced })
                 return true
             }
@@ -521,14 +523,15 @@ priv fn pull_command_conflicts(command: str) -> bool {
 
 /// Return true if `work` could conflict with an open background pull (account/session/network
 /// changes), including conflicting commands routed via `ServiceAsk`.
+/// Local reads, triage writes and draft edits do not conflict.
 pub fn active_pull_conflicts(active: ActivePull, parked: ParkedPulls, work: Work) -> bool {
     if active is .None && parked.empty() { return false }
     match work {
         .SignInImap { .. } | .SignInGoogle { .. } | .SignInMicrosoft { .. }
         | .MailboxChanges { .. } | .FolderRead { .. } | .Release { .. }
-        | .UploadDraft { .. } | .Import { .. } => true
-        .Command { json } => pull_command_conflicts(json)
-        .ServiceAsk { ask } => ask.resume != 0 || pull_command_conflicts(ask.command)
+        | .UploadDraft { .. } | .Import { .. } | .DesktopCheck { .. } | .PauseIncoming => true
+        .Command { json } => pull_command_conflicts(json) || imap_command_barrier(json) is .Some(_)
+        .ServiceAsk { ask } => ask.resume != 0 || pull_command_conflicts(ask.command) || imap_command_barrier(ask.command) is .Some(_)
         _ => false
     }
 }
@@ -588,7 +591,7 @@ fn pull_record_ok(mut sched: AutoSync, account: str, kind: str, skip_meta: bool,
     if has_more {
         sched.paces[idx].next_sync_ms = now_ms + AUTOSYNC_RESUME_MS
     } else if !sched.paces[idx].nudged {
-        sched.paces[idx].next_sync_ms = now_ms + autosync_interval_for(sched, kind, sched.paces[idx].idle_active)
+        sched.paces[idx].next_sync_ms = now_ms + autosync_interval_for(sched, kind, sched.paces[idx].idle_generation != 0)
     }
 }
 
@@ -624,29 +627,10 @@ priv fn active_open_imap(mut db: sqlite.Db, login: SignIn) -> (bool, ActivePull)
     errdefer provider.ImapLink.close(move link)
     prepare_pull(mut db, login)?
     let result = Transfer {}
-    let places: Vec<post.Place> = []
-    let selected = ""
-    let name = ""
-    for folder in link.folders() {
-        if !provider.imap_folder_selectable(folder) { continue }
-        let role = folder_role(folder)
-        let chosen = folder.name == login.folder || (role is .Inbox && login.folder.eq_ignore_ascii_case("INBOX"))
-        let key = if role is .Inbox { "INBOX" } else { post.sha256_hex(folder.name) }
-        if chosen { selected = key.clone(); name = folder.name.clone() }
-        places.push(post.Place { key, remote: folder.name.clone(), name: folder.name.clone(), role, delimiter: .Some(folder.delimiter.clone()) })
-    }
-    if selected == "" { fail provider.ProviderError.Gone }
+    let (places, selected, name) = imap_places(link, login)?
     result.labels = post.sync_places(mut db, login.account, places, false, wall_ms())?
     let progress = post.sync_progress(mut db, login.account, selected)?
-    let known: Vec<provider.ImapSeen> = []
-    for row in post.sync_known(mut db, login.account, selected)? {
-        known.push(provider.ImapSeen { uid: row.uid, unread: row.unread, starred: row.starred })
-    }
-    for key in post.unreadable_known(mut db, login.account, selected)? {
-        if provider.imap_key_parts(key) is .Some(part) && part.validity == progress.validity && part.mailbox_key == selected {
-            known.push(provider.ImapSeen { uid: part.uid, unread: false, starred: false })
-        }
-    }
+    let known = imap_known(mut db, login.account, selected, progress.validity)?
     let pulled = link.sync(name, selected, imap_resume(progress), known)?
     if pulled.validity == 0 { fail provider.ProviderError.Protocol }
     if pulled.reset && login.head_only { fail provider.ProviderError.InvalidCheckpoint }
@@ -735,22 +719,40 @@ pub struct PullBegin {
 /// Start one preemptible background pull for the next eligible account when `active` is `.None`.
 pub fn active_pull_begin(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync,
                          profile_dir: str, now_ms: u64, mut active: ActivePull, mut parked: ParkedPulls,
-                         rx: std.sync.Channel<Work>) -> PullBegin
+                         rx: std.sync.Channel<Work>, imap: ImapPool) -> PullBegin
     needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError } {
     if !(active is .None) || rx.is_closed() { return PullBegin {} }
     let announced: Vec<str> = []
     if !parked.empty() { for p in sched.paces { if p.nudged { announced.push(p.account.clone()) } } }
     let revoked = false
-    let .Some(login) = autosync_pick_pull(mut db, mut logins, mut sched, profile_dir, now_ms, mut revoked)? else {
+    let workers_only = imap.enabled && rx.len() != 0
+    let .Some(login) = autosync_pick_pull(mut db, mut logins, mut sched, profile_dir, now_ms, workers_only, mut revoked)? else {
         return PullBegin { attempted: revoked, changed: revoked, failed: revoked }
     }
     let account = login.account.clone()
-    if active_pull_resume(mut active, mut parked, account, announced.contains(account), now_ms) { return PullBegin { attempted: true } }
+    if active_pull_resume(mut active, mut parked, login, announced.contains(account), now_ms) { return PullBegin { attempted: true } }
     let kind = login.kind.clone()
     let skip_meta = login.skip_meta
     let rev = post.revision(mut db)?
     let opened: Result<(bool, ActivePull), PullTrouble> = try {
+        if imap.enabled && kind == "imap" && login.head_only {
+            prepare_pull(mut db, login)?
+            let selected = login_place(login)
+            let progress = post.sync_progress(mut db, account, selected)?
+            let known = imap_known(mut db, account, selected, progress.validity)?
+            let slot = imap_free_slot(sched, true)
+            let idx = pace_index(mut sched, account)
+            let filed = if selected == "INBOX" && now_ms >= sched.paces[idx].last_filed_ms + AUTOSYNC_INTERVAL_MS {
+                let (folders, next) = post.filed_folders(mut db, account, sched.paces[idx].filed_after, provider.IMAP_PEEK_CHUNK)?
+                ImapFiled { folders, next, due: true }
+            } else { ImapFiled {} }
+            login.smtp_secret = ""
+            if !imap_start(imap, mut sched, account, slot, .Read { login, checkpoint: progress.checkpoint, known, filed }) {
+                fail provider.ProviderError.Offline
+            }
+            return PullBegin { attempted: true, changed: post.revision(mut db)? != rev }
+        }
         let pair = if kind == "gmail" { active_open_gmail(mut db, login)? } else { active_open_imap(mut db, login)? }
         .Ok(move pair)
     } catch {
@@ -792,7 +794,7 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                         now_ms: u64, rx: std.sync.Channel<Work>, other_due: bool) -> PullStep
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError } {
-    if rx.is_closed() {
+    if rx.is_closed() || (active is .Imap { login, .. } && !imap_session_live(login)) {
         active_pull_flush_and_drop(mut db, mut active)
         return PullStep { done: true }
     }

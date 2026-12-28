@@ -21,7 +21,8 @@ priv fn service_command(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: A
     if ask.part is .Finished { return depot.Reply { result: "{\"ok\":\"NoChange\"}" } }
     let command = ask.command
     let fields = std.json.Cursor.new(command)
-    if (fields.next_field() ?? .None) is .Some(first) && (first.key_eq("RunSendCheck") || first.key_eq("QuotaProbe")) {
+    let first_field = fields.next_field() ?? .None
+    if first_field is .Some(first) && (first.key_eq("RunSendCheck") || first.key_eq("QuotaProbe")) {
         return try {
             if first.key_eq("QuotaProbe") { quota_start(mut db, logins, mut run, command, intent)? }
             else { check_start(mut db, logins, mut run, command, intent)? }
@@ -34,6 +35,9 @@ priv fn service_command(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: A
     let compat_reply = api_compat_command(mut db, mut logins, mut sched, mut compat, profile_dir, demo, command)
     if compat_reply is .None { autosync_note_command(mut sched, command) }
     let result = compat_reply ?? autosync_request(mut db, mut logins, sched, command)? ?? local_command(mut db, command)
+    if result == "{\"ok\":\"Configured\"}" && first_field is .Some(f) && f.key_eq("NetworkChanged") {
+        autosync_nudge_ready(mut sched, logins, wall_ms(), 0)
+    }
     let changed = draft_change(command, result)
     depot.Reply { result: move result, changed }
 }
@@ -141,7 +145,7 @@ priv fn server_owner(path: str, demo: bool, auto_online: bool, offline: bool, in
     if replies.send(depot.Reply { result: move first, wake_at: due }) is .Err(_) { return }
     loop {
         let command = try { commands.recv()? } catch { std.sync.ChannelClosed {} => break }
-        let _ = idle_drain(idle_ev, mut sched, wall_ms())
+        let _ = idle_drain(idle_ev, mut idle_state, mut sched, wall_ms())
         if command.hook is .Some(_) {
             let .Some(hreq) = std.mem.replace(mut command.hook, .None) else { continue }
             let hdir = if hooks_dir.len() > 0 { hooks_dir.clone() } else { profile_dir.clone() }
@@ -162,7 +166,7 @@ priv fn server_owner(path: str, demo: bool, auto_online: bool, offline: bool, in
         let replayed = false
         let reply = service_result(mut db, mut logins, mut sched, mut compat, profile_dir, demo, mut run, mut probe, command, mut replayed)?
         if !demo && !replayed { kc_on_command_done(mut db, profile_dir, command.command, reply.result) }
-        let _ = idle_drain(idle_ev, mut sched, wall_ms())
+        let _ = idle_drain(idle_ev, mut idle_state, mut sched, wall_ms())
         let end_path = post.path_state(db)
         idle_reconcile(mut idle_state, idle_ctl, logins, sched.enabled && !demo && !offline && !end_path.offline() && !end_path.limited())
         due = autosync_next_wake(mut db, logins, sched, next_mail(mut db, mut age)?)?

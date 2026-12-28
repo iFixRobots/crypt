@@ -57,7 +57,7 @@ pub struct EvidenceSeen {
 /// The UIDVALIDITY an IMAP copy's key names, when the key is exactly "<place>:<validity>:<uid>"
 /// for the copy's own place and UID, both numbers in plain decimal. None for anything else:
 /// such a copy addresses nothing a server can be asked about.
-priv fn ev_validity(key: str, place: str, uid: u32) -> Option<u32> {
+fn imap_copy_validity(key: str, place: str, uid: u32) -> Option<u32> {
     let head: str = "${place}:"
     let tail: str = ":${uid}"
     if uid == 0 || place.len() == 0 || !key.starts_with(head) || !key.ends_with(tail) { return .None }
@@ -146,7 +146,7 @@ priv fn ev_plan(mut db: sqlite.Db, account: str, thread: str) -> EvidencePlan ne
                 // An IMAP copy is a UID of one mailbox epoch. The epoch is the one its key
                 // names; a mailbox never pulled has no other, and the server must agree.
                 if !placed || remote.len() == 0 || uid > 4294967295 { fail stale() }
-                let .Some(named) = ev_validity(key, place, uid.to_u32()) else { fail stale() }
+                let .Some(named) = imap_copy_validity(key, place, uid.to_u32()) else { fail stale() }
                 if pulled && validity != named.to_u64() { fail stale() }
                 copy.place = place.clone()
                 copy.remote = remote.clone()
