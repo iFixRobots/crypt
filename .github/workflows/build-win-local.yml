@@ -1,0 +1,169 @@
+name: Build Windows x64 (local-all-fixes)
+on:
+  push:
+    branches: [iFixRobots/local-all-fixes-win]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  LLVM_VERSION: "21.1.8"
+  LLVM_WIN64_ARCHIVE: "clang+llvm-21.1.8-x86_64-pc-windows-msvc.tar.xz"
+  LLVM_WIN64_SHA256: "749d22f565fcd5718dbed06512572d0e5353b502c03fe1f7f17ee8b8aca21a47"
+
+jobs:
+  emit:
+    if: github.repository == 'iFixRobots/crypt'
+    runs-on: macos-26
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.emit.outputs.version }}
+      sha_win_x64: ${{ steps.emit.outputs.sha_win_x64 }}
+      sha_web: ${{ steps.emit.outputs.sha_web }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+          no-cache: true
+
+      - name: Typecheck and build browser web UI
+        working-directory: web
+        run: |
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun run build
+          test -s dist/index.html
+
+      - name: Install pinned Blood toolchain
+        run: env -u GITHUB_REPOSITORY bash scripts/install-toolchain.sh
+
+      - name: Blood type and ownership check
+        run: ./scripts/b --all-errors check
+
+      - id: emit
+        name: Emit Windows x64 LLVM IR and bundle web UI
+        run: |
+          ver="$(tr -d '[:space:]' < VERSION)"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/emit"
+          ./scripts/b --all-errors build crypt.main --release --target x86_64-pc-windows-msvc --emit-ir -o "$RUNNER_TEMP/ir-win_x64"
+          COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/emit/ir-win_x64.tar.gz" -C "$RUNNER_TEMP/ir-win_x64" .
+          COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/emit/web-dist.tar.gz" -C web/dist .
+          echo "sha_win_x64=$(shasum -a 256 "$RUNNER_TEMP/emit/ir-win_x64.tar.gz" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          echo "sha_web=$(shasum -a 256 "$RUNNER_TEMP/emit/web-dist.tar.gz" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: win-ir-and-web
+          path: ${{ runner.temp }}/emit/
+          retention-days: 1
+          if-no-files-found: error
+
+  build-win:
+    if: github.repository == 'iFixRobots/crypt'
+    needs: emit
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: win-ir-and-web
+          path: ${{ runner.temp }}/emit
+
+      - name: Locate MSVC & Windows 11 SDK
+        run: |
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module (Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          $beforeSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          foreach ($p in ($env:PATH -split ';')) { if ($p) { [void]$beforeSet.Add($p) } }
+          Enter-VsDevShell -VsInstallPath $vsPath -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          foreach ($p in ($env:PATH -split ';')) {
+            if ($p -and -not $beforeSet.Contains($p)) { $p | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append }
+          }
+          foreach ($v in @("INCLUDE","LIB","LIBPATH","WindowsSdkDir","WindowsSDKVersion","VCToolsInstallDir")) {
+            $val = [Environment]::GetEnvironmentVariable($v)
+            if (-not [string]::IsNullOrWhiteSpace($val)) { "$v=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append }
+          }
+
+      - name: Provision LLVM ${{ env.LLVM_VERSION }}
+        run: |
+          $llvmRoot = Join-Path $env:RUNNER_TEMP "llvm-$($env:LLVM_VERSION)"
+          New-Item -ItemType Directory -Force -Path $llvmRoot | Out-Null
+          $archive = Join-Path $env:RUNNER_TEMP $env:LLVM_WIN64_ARCHIVE
+          $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$($env:LLVM_VERSION)/$($env:LLVM_WIN64_ARCHIVE)"
+          curl.exe --proto '=https' -fsSL --retry 3 --retry-delay 5 -o $archive $url
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download LLVM" }
+          $got = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($got -ne $env:LLVM_WIN64_SHA256) { throw "LLVM SHA-256 mismatch: $got" }
+          & "$env:SystemRoot\System32\tar.exe" -xf $archive --strip-components=1 -C $llvmRoot
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract LLVM" }
+          Remove-Item -LiteralPath $archive -Force
+          (Join-Path $llvmRoot 'bin') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Link, package, and verify Windows x64 installer
+        env:
+          EXPECTED_SHA: ${{ needs.emit.outputs.sha_win_x64 }}
+          EXPECTED_WEB_SHA: ${{ needs.emit.outputs.sha_web }}
+          CRYPT_RELEASE_VERSION: ${{ needs.emit.outputs.version }}
+          CRYPT_BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          $irTar = Join-Path $env:RUNNER_TEMP 'emit\ir-win_x64.tar.gz'
+          $webTar = Join-Path $env:RUNNER_TEMP 'emit\web-dist.tar.gz'
+          if ((Get-FileHash -LiteralPath $irTar -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:EXPECTED_SHA) { throw 'win IR SHA mismatch' }
+          if ((Get-FileHash -LiteralPath $webTar -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:EXPECTED_WEB_SHA) { throw 'web SHA mismatch' }
+          $irDir = Join-Path $env:RUNNER_TEMP 'ir'
+          $webDir = Join-Path $env:RUNNER_TEMP 'web'
+          $binDir = Join-Path $env:RUNNER_TEMP 'bin'
+          $distDir = Join-Path $env:RUNNER_TEMP 'dist'
+          New-Item -ItemType Directory -Force -Path $irDir, $webDir, $binDir, $distDir | Out-Null
+          & "$env:SystemRoot\System32\tar.exe" -xzf $irTar -C $irDir
+          & "$env:SystemRoot\System32\tar.exe" -xzf $webTar -C $webDir
+
+          ./scripts/ci-link-win.ps1 -IrDir $irDir -OutDir $binDir
+          ./scripts/package-win-ci.ps1 -BinDir $binDir -WebDir $webDir -OutDir $distDir
+
+          $setup = Join-Path $distDir 'Crypt-windows-x64-setup.exe'
+          $zipPath = Join-Path $distDir 'Crypt-windows-x64.zip'
+          $install = Join-Path $env:RUNNER_TEMP 'verify-install'
+          $zipDir = Join-Path $env:RUNNER_TEMP 'verify-zip'
+          $reg = 'Software\CryptLocalCheck'
+          New-Item -ItemType Directory -Force -Path $zipDir | Out-Null
+          & "$env:SystemRoot\System32\tar.exe" -xf $zipPath -C $zipDir
+          & $setup --install-dir $install --reg-root $reg --no-start-menu --no-start
+          if ($LASTEXITCODE -ne 0) { throw 'Installer failed' }
+          foreach ($name in 'inbox.exe','inboxctl.exe','Inbox.ico','README.txt','web/index.html') {
+            if ((Get-FileHash "$zipDir/$name").Hash -ne (Get-FileHash "$install/$name").Hash) { throw "$name differs" }
+          }
+          $wantVer = "Crypt $($env:CRYPT_RELEASE_VERSION) ($($env:CRYPT_BUILD_NUMBER))"
+          $gotVer = (& "$install/inbox.exe" --version | Out-String).Trim()
+          if ($gotVer -ne $wantVer) { throw "Installed inbox.exe --version got '$gotVer', expected '$wantVer'" }
+          & $setup --uninstall --install-dir $install --reg-root $reg --no-start-menu
+          if ($LASTEXITCODE -ne 0 -or (Test-Path "$install/inbox.exe") -or (Test-Path "$install/web")) { throw 'Uninstall failed' }
+
+          $sums = @()
+          foreach ($name in 'Crypt-windows-x64-setup.exe','Crypt-windows-x64.zip') {
+            $h = (Get-FileHash -LiteralPath (Join-Path $distDir $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            $sums += "$h  $name"
+          }
+          $sums | Set-Content -LiteralPath (Join-Path $distDir 'SHA256SUMS.txt') -Encoding ascii
+          Write-Host 'Windows x64 installer and portable zip verified OK'
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Crypt-windows-x64
+          path: ${{ runner.temp }}/dist/
+          retention-days: 14
+          if-no-files-found: error
