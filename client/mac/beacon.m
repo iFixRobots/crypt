@@ -7,6 +7,8 @@ extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods,
 static _Atomic(uint64_t) answer = 1;
 static _Atomic(uint64_t) beaconHost;
 static _Atomic(uint64_t) beaconEvent;
+static _Atomic(uint64_t) currentBadge = 0;
+static _Atomic(uint64_t) badgeAuthRequested = 0;
 static NSMutableArray<NSData *> *pressed;
 static NSString *bundleId;
 static NSString *const kBeaconCategoryMail = @"crypt.mail";
@@ -67,13 +69,55 @@ static void storeAnswer(uint64_t value) {
     }
 }
 
+static void readSettings(void);
+
+static void applyBadge(BOOL forceRefresh) {
+    void (^work)(void) = ^{
+        @autoreleasepool {
+            if (!NSApp) return;
+            uint64_t count = atomic_load(&currentBadge);
+            if (forceRefresh && count) NSApp.dockTile.badgeLabel = nil;
+            NSApp.dockTile.badgeLabel = count ? [NSString stringWithFormat:@"%llu", (unsigned long long)count] : nil;
+            [NSApp.dockTile display];
+        }
+    };
+    if (NSThread.isMainThread) work();
+    else dispatch_async(dispatch_get_main_queue(), work);
+}
+
+static void requestBadgeAuth(UNAuthorizationOptions options) {
+    if (atomic_exchange(&badgeAuthRequested, 1) != 0) return;
+    [UNUserNotificationCenter.currentNotificationCenter requestAuthorizationWithOptions:options
+        completionHandler:^(BOOL granted, NSError *error) {
+            if ([error.domain isEqualToString:UNErrorDomain] && error.code == UNErrorCodeNotificationsNotAllowed) {
+                storeAnswer(0);
+                return;
+            }
+            if (granted) applyBadge(YES);
+            readSettings();
+        }];
+}
+
 static void readSettings(void) {
     [UNUserNotificationCenter.currentNotificationCenter getNotificationSettingsWithCompletionHandler:
         ^(UNNotificationSettings *settings) {
             uint64_t value = 2;
-            if (settings.authorizationStatus == UNAuthorizationStatusNotDetermined) value = 1;
-            else if (settings.authorizationStatus == UNAuthorizationStatusDenied) value = 3;
+            if (settings.authorizationStatus == UNAuthorizationStatusNotDetermined ||
+                (settings.authorizationStatus == UNAuthorizationStatusProvisional &&
+                 settings.alertSetting == UNNotificationSettingNotSupported)) {
+                value = 1;
+            } else if (settings.authorizationStatus == UNAuthorizationStatusDenied) {
+                value = 3;
+            }
             storeAnswer(value);
+            if (settings.badgeSetting == UNNotificationSettingNotSupported) {
+                if (settings.authorizationStatus == UNAuthorizationStatusNotDetermined ||
+                    settings.authorizationStatus == UNAuthorizationStatusProvisional) {
+                    requestBadgeAuth(UNAuthorizationOptionProvisional | UNAuthorizationOptionBadge);
+                } else if (settings.authorizationStatus == UNAuthorizationStatusAuthorized) {
+                    requestBadgeAuth(UNAuthorizationOptionAlert | UNAuthorizationOptionBadge);
+                }
+            }
         }];
 }
 
@@ -159,13 +203,15 @@ uint64_t blood_crypt_beacon_start(uint64_t host, uint64_t event) {
 uint64_t blood_crypt_beacon_ask(void) {
     @autoreleasepool {
         if (!packaged() || !atomic_load(&answer)) return 0;
-        [UNUserNotificationCenter.currentNotificationCenter requestAuthorizationWithOptions:UNAuthorizationOptionAlert
+        [UNUserNotificationCenter.currentNotificationCenter
+            requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionBadge)
             completionHandler:^(BOOL granted, NSError *error) {
-                (void)granted;
-                if ([error.domain isEqualToString:UNErrorDomain] && error.code == UNErrorCodeNotificationsNotAllowed)
+                if ([error.domain isEqualToString:UNErrorDomain] && error.code == UNErrorCodeNotificationsNotAllowed) {
                     storeAnswer(0);
-                else
+                } else {
+                    if (granted) applyBadge(YES);
                     readSettings();
+                }
             }];
         return 1;
     }
@@ -174,7 +220,8 @@ uint64_t blood_crypt_beacon_ask(void) {
 uint64_t blood_crypt_beacon_badge(uint64_t count) {
     @autoreleasepool {
         if (!packaged() || !NSApp) return 0;
-        NSApp.dockTile.badgeLabel = count ? [NSString stringWithFormat:@"%llu", (unsigned long long)count] : nil;
+        atomic_store(&currentBadge, count);
+        applyBadge(NO);
         return 1;
     }
 }
