@@ -126,20 +126,23 @@ fn transfer_mail(mut db: sqlite.Db, login: SignIn, pull: bool) -> Transfer
     // A pull can span multiple page transactions. Report its outcome once,
     // using a stable local reason rather than a server response.
     if !pull { return exchange_mail(mut db, login, false, .None)? }
-    let reason = "Other"
-    errdefer { let _ = pull_outcome(mut db, login.account, reason, wall_ms()) ?? () }
+    let trouble = PullTrouble { kind: "Other", reason: "" }
+    errdefer { let _ = pull_outcome(mut db, login.account, trouble, wall_ms()) ?? () }
     let received = try {
         exchange_mail(mut db, login, true, .None)?
     } catch {
-        provider.ProviderError.Authorization => { reason = "SignIn"; fail provider.ProviderError.Authorization }
-        provider.ProviderError.Tls => { reason = "Certificate"; fail provider.ProviderError.Tls }
-        provider.ProviderError.Offline => { reason = "Offline"; fail provider.ProviderError.Offline }
-        provider.ProviderError.Refused => { reason = "ServerRefusing"; fail provider.ProviderError.Refused }
         sqlite.SqliteError { kind, extended, offset, message } => {
-            reason = "Storage"
+            trouble = PullTrouble { kind: "Storage", reason: "storageError" }
             fail sqlite.SqliteError { kind, extended, offset, message: message.clone() }
         }
-        _ => ?
+        post.Fault { kind, provider: prov, reason: why, seconds } => {
+            trouble = PullTrouble { kind: "Other", reason: "localSyncError" }
+            fail post.Fault { kind, provider: prov.clone(), reason: why.clone(), seconds }
+        }
+        e => {
+            trouble = pull_err_trouble(e)
+            fail e
+        }
     }
     post.sync_outcome(mut db, login.account, "", wall_ms())?
     received

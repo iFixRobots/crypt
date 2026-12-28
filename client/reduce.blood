@@ -1109,6 +1109,11 @@ pub fn reduce(mut s: Shell, act: Act) -> Cmd<Act> {
             request(mut s, .CheckMail)
             if !s.search.open { folder_visible(mut s, s.list.scope) }
         }
+        .CheckAccount { account } => {
+            let label = trouble_account_label(s, account)
+            request(mut s, .CheckAccount { account: account.clone() })
+            s.say("Checking ${label}…", .Quiet, "", .Nothing, 4000)
+        }
         .ReadFolder { account, name } => folder_request(mut s, account, name)
         .InboxCheck { account, retry } => {
             request(mut s, .InboxCheck { account: account.clone(), retry })

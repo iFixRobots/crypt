@@ -134,7 +134,7 @@ pub fn ui_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: 
 pub fn ui_band_issue(s: Shell) -> (str, str) {
     if s.net.down { return ("Offline", "Offline") }
     for a in s.dir.accounts {
-        if a.trouble != "" { return (a.trouble.clone(), sync_status(a)) }
+        if a.trouble != "" { return (a.trouble.clone(), sync_status(s, a)) }
     }
     ("", "")
 }

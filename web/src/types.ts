@@ -55,6 +55,7 @@ export interface AccountTrouble {
 
 export interface AccountEntry {
   info: AccountInfo
+  server?: string | null
   identities: Identity[]
   sender_aliases: SenderAlias[]
   rights: AccountRights

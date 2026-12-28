@@ -1247,17 +1247,53 @@ const actions: Actions = {
   async checkNow() {
     if (state.checking) return
     state.checking = true
-    updateBandOnly()
+    if (state.settingsOpen) render()
+    else updateBandOnly()
     try {
       await cmd({ CheckNow: null })
       await loadDirectory()
       await loadView({ quiet: true, preserveScroll: true })
       showToast("Mail checked")
     } catch (err) {
+      try {
+        await loadDirectory()
+      } catch {
+        /* ignore refresh error after failed check */
+      }
       handleError(err, "Couldn't check mail.")
     } finally {
       state.checking = false
-      updateBandOnly()
+      if (state.settingsOpen) render()
+      else updateBandOnly()
+    }
+  },
+
+  async checkAccount(account: string) {
+    if (state.checking) return
+    const hadTrouble = Boolean(state.dir?.accounts.find((a) => a.info.id === account)?.trouble)
+    state.checking = true
+    if (state.settingsOpen) render()
+    else updateBandOnly()
+    try {
+      await cmd({ CheckNow: account })
+      await loadDirectory()
+      await loadView({ quiet: true, preserveScroll: true })
+      const acct = state.dir?.accounts.find((a) => a.info.id === account)
+      if (acct && hadTrouble && !acct.trouble) {
+        const label = acct.info.name || acct.info.address || "account"
+        showToast(`Checked ${label}`)
+      }
+    } catch (err) {
+      try {
+        await loadDirectory()
+      } catch {
+        /* ignore refresh error after failed check */
+      }
+      handleError(err, "Couldn't check account.")
+    } finally {
+      state.checking = false
+      if (state.settingsOpen) render()
+      else updateBandOnly()
     }
   },
 

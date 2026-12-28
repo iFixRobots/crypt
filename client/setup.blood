@@ -521,7 +521,7 @@ pub fn setup_finish(mut s: Shell, ticket: u64, result: str) {
                 s.say(if rejoined { "Signed in with Google" } else { "Google account added" }, .Quiet, "", .Nothing, 4000)
             } else if microsoft {
                 s.say(microsoft_done_words(rejoined), .Quiet, "", .Nothing, 4000)
-            } else if sending != "" {
+            } else if sending != "" && reading == "" {
                 s.say("Sending enabled", .Quiet, "", .Nothing, 4000)
             } else if s.out.online_send.contains(reading) {
                 s.say(if rejoined { "Signed in" } else { "Account added" }, .Quiet, "", .Nothing, 4000)

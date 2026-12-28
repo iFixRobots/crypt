@@ -36,6 +36,7 @@ export interface Actions {
   runSearch: (query: string) => void
   exitSearch: () => void
   checkNow: () => void
+  checkAccount: (account: string) => void
   // Mail mutations
   archiveKey: (key: ConvKey, leaveReader?: boolean) => void
   trashKey: (key: ConvKey, leaveReader?: boolean) => void

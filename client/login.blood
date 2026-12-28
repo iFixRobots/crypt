@@ -295,8 +295,13 @@ fn setup_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, profile_dir: str, d
                 .None => { saved = false }
             }
         }
+        let has_send = false
+        for current in logins {
+            if current.account == account && current.send { has_send = true; break }
+        }
+        let send_field = if has_send { ",\"sending\":${std.json.encode(account)}" } else { "" }
         let sf = if saved { "" } else { ",\"saved\":false" }
-        return "{\"ok\":\"Configured\",\"reading\":${std.json.encode(account)}${sf}}"
+        return "{\"ok\":\"Configured\",\"reading\":${std.json.encode(account)}${send_field}${sf}}"
     }
     answer
 }
