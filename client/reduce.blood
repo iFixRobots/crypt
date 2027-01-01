@@ -1082,7 +1082,10 @@ fn red_back(mut s: Shell) {
     else if s.palette.open { red_palette_close(mut s) }
     else if s.reader.open && s.reader.headers_open { s.reader.headers_open = false }
     else if s.setup.open { setup_close(mut s) }
-    else if s.prefs_open { s.prefs_open = false }
+    else if s.prefs_open {
+        native_prefs_closed(mut s)
+        s.prefs_open = false
+    }
     else if s.draft.open { red_close(mut s) }
     else if s.folders_open { s.folders_open = false }
     // The reader's look at a file is put away before the conversation under it (reader_preview.blood).
@@ -1437,7 +1440,10 @@ pub fn reduce(mut s: Shell, act: Act) -> Cmd<Act> {
             keymap_rest(mut s)
             native_prefs_opened(mut s)
         }
-        .PrefsClose => { s.prefs_open = false }
+        .PrefsClose => {
+            native_prefs_closed(mut s)
+            s.prefs_open = false
+        }
         .SetDark { on } => {
             s.prefs.dark = on
             s.prefs.appearance = if on { .Dark } else { .Light }

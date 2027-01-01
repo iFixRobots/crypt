@@ -120,7 +120,7 @@ pub fn mcp_controls_defs(mut out: post.Out) {
     mcpc_close(mut out, ["account", "role"], "Accounts", "manage", false, false)
 
     mcpc_open(mut out, "set_preference", "Set preference",
-        "Updates one preference key in the profile (e.g. dark, density, split, split_width, group_feed, theme, accent, sidebar, auto_sync, auto_images, auto_archive_signin_codes, pinned_labels). Requires allow_manage.")
+        "Updates one preference key in the profile (e.g. dark, density, split, split_width, group_feed, theme, accent, sidebar, auto_sync, bg_folder_limit, auto_images, auto_archive_signin_codes, pinned_labels). Requires allow_manage.")
     mcpc_pstr(mut out, "key", "", "Preference key name.")
     mcpc_pany(mut out, "value", "New JSON value for the preference.")
     mcpc_close(mut out, ["key", "value"], "Preferences", "manage", false, false)
@@ -201,6 +201,12 @@ priv fn ctrl_parse_pref_patch(args: std.json.Value) -> Result<PrefPatch, str> {
     if key == "auto_archive_signin_codes" {
         let .Bool { value: on } = val else { return .Err("auto_archive_signin_codes must be true or false.") }
         return .Ok(.AutoArchiveSignin { on })
+    }
+    if key == "bg_folder_limit" {
+        let .Number { value } = val else { return .Err("bg_folder_limit must be a non-negative integer (0 for all).") }
+        let .Some(n) = bg_folder_limit_parse_u64(value.text) else { return .Err("bg_folder_limit must be a non-negative integer (0 for all).") }
+        if n > BG_FOLDER_LIMIT_MAX { return .Err("bg_folder_limit must be at most 1000000.") }
+        return .Ok(.File { key, value: val })
     }
     let ok = match key {
         "dark" | "split" | "group_feed" | "code_done_on_copy" | "split_inbox" | "show_empty_tabs" | "advance_newer" | "show_account_labels" | "alerts" | "menu_bar"
@@ -667,7 +673,7 @@ priv fn ctrl_read_preferences(tx: std.sync.Sink<Work>, rx: std.sync.Channel<Mail
     } else {
         // Scoped clients receive only global non-account-bearing preferences (no signatures, snippets, spaces, or session ids).
         out.obj()
-        for k in ["dark", "density", "split", "split_width", "group_feed", "code_done_on_copy", "split_inbox", "show_empty_tabs", "advance_newer", "show_account_labels", "layout", "auto_sync", "keep_running", "contact_pictures", "gravatar", "update_channel"] {
+        for k in ["dark", "density", "split", "split_width", "group_feed", "code_done_on_copy", "split_inbox", "show_empty_tabs", "advance_newer", "show_account_labels", "layout", "auto_sync", "bg_folder_limit", "keep_running", "contact_pictures", "gravatar", "update_channel"] {
             if mcpc_has(src_prefs, k) {
                 out.key(k)
                 mcpc_write_scrubbed(mut out, field(src_prefs, k))

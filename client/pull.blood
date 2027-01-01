@@ -4,6 +4,8 @@ const RAW_LIMIT: u64 = 67_108_864
 pub const AUTOSYNC_PULL_ITEMS: u64 = 32
 /// Per-slice body-fetch cap for preemptible background IMAP folder pulls before rotating.
 pub const AUTOSYNC_BG_FOLDER_ITEMS: u64 = 128
+/// Default historical message cap per folder for automatic background IMAP folder sync.
+pub const AUTOSYNC_BG_FOLDER_BACKFILL_CAP: u64 = 200
 pub const AUTOSYNC_PULL_CHUNK: u64 = 16
 pub const AUTOSYNC_PULL_CHUNK_BYTES: u64 = 4_194_304
 pub const AUTOSYNC_RESUME_MS: u64 = 2_000
@@ -32,6 +34,32 @@ fn pull_imap_newest_first(move changes: Vec<provider.Change>) -> Vec<provider.Ch
     loop {
         let ch = presents.pop() catch { std.NotFound { .. } => break }
         out.push(move ch)
+    }
+    out
+}
+
+/// Cap background folder `.Present` downloads (already ordered newest-first) so large historical
+/// folders fetch at most `cap` messages on initial or widened backfill, while newly arrived UIDs
+/// above `known_max_uid` always sync. A `cap` of `0` disables capping (`BgFolderLimit.All`).
+fn pull_cap_bg_presents(move changes: Vec<provider.Change>, known_count: u64, known_max_uid: u32, cap: u64) -> Vec<provider.Change> {
+    if cap == 0 { return changes }
+    let older_budget: u64 = if known_count >= cap { 0 } else { cap - known_count }
+    let older_kept: u64 = 0
+    let out: Vec<provider.Change> = Vec.with_capacity<provider.Change>(changes.len())
+    for ch in move changes {
+        if ch is .Present { key, .. } {
+            let uid = match provider.imap_key_parts(key) {
+                .Some(p) => p.uid
+                .None => 0u32
+            }
+            if known_max_uid == 0 || uid <= known_max_uid {
+                if older_kept >= older_budget { continue }
+                older_kept += 1
+            }
+            out.push(move ch)
+        } else {
+            out.push(move ch)
+        }
     }
     out
 }
@@ -151,13 +179,15 @@ struct ImapListing {
     changes: Vec<provider.Change>
     end: post.SyncEnd
     reset: bool
+    known_count: u64 = 0
+    known_max_uid: u32 = 0
 }
 
 /// Sync the account's folder directory from `link.folders()`, resolve `login.folder` (requiring
 /// `expect_key` when non-empty so a non-inbox folder never resolves to `INBOX`), and construct the
 /// sans-I/O `ImapSync` flow from stored and unreadable copies.
 fn imap_prepare_sync(mut db: sqlite.Db, link: provider.ImapLink, login: SignIn,
-                     expect_key: str, require_bg_syncable: bool, mut result: Transfer) -> (str, str, provider.ImapSync)
+                     expect_key: str, require_bg_syncable: bool, bg_cap: u64, mut result: Transfer) -> (str, str, provider.ImapSync)
     needs { sqlite.SqliteSys, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     let places: Vec<post.Place> = []
@@ -195,6 +225,7 @@ fn imap_prepare_sync(mut db: sqlite.Db, link: provider.ImapLink, login: SignIn,
         }
     }
     let flow = provider.ImapSync.new(name, selected, imap_resume(progress), known)
+    if bg_cap > 0 { flow.set_bg_cap(bg_cap) }
     (selected, name, move flow)
 }
 
@@ -215,42 +246,48 @@ fn imap_finish_sync(mut db: sqlite.Db, login: SignIn, selected: str, name: str,
 
 /// Synchronously run `imap_prepare_sync`, drive `ImapSync` to completion, and return `ImapListing`.
 fn imap_list_and_sync(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn,
-                      expect_key: str, require_bg_syncable: bool, mut result: Transfer) -> ImapListing
+                      expect_key: str, require_bg_syncable: bool, bg_cap: u64, mut result: Transfer) -> ImapListing
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
-    let (selected, name, flow) = imap_prepare_sync(mut db, link, login, expect_key, require_bg_syncable, mut result)?
+    let (selected, name, flow) = imap_prepare_sync(mut db, link, login, expect_key, require_bg_syncable, bg_cap, mut result)?
     let deadline_ns = link.stream_deadline_ns()
     let pulled = loop {
         if link.sync_step(mut flow, deadline_ns)? is .Some(synced) { break synced }
     }
-    imap_finish_sync(mut db, login, selected, name, move pulled)?
+    let listing = imap_finish_sync(mut db, login, selected, name, move pulled)?
+    listing.known_count = flow.known_count()
+    listing.known_max_uid = flow.known_max_uid()
+    listing
 }
 
 fn pull_imap(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn, mut result: Transfer)
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     let deferred: Vec<str> = []
-    pull_imap_inner(mut db, mut link, login, "", mut result, false, mut deferred)?
+    pull_imap_inner(mut db, mut link, login, "", 0, mut result, false, mut deferred)?
 }
 
 /// Like `pull_imap`, but enforces `expect_key`, moves previously timed-out keys in `deferred` to
 /// the tail, flushes already-fetched items on read failure, and records/clears timed-out keys.
 fn pull_imap_deferred(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn, expect_key: str,
-                      mut result: Transfer, mut deferred: Vec<str>)
+                      bg_cap: u64, mut result: Transfer, mut deferred: Vec<str>)
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
-    pull_imap_inner(mut db, mut link, login, expect_key, mut result, true, mut deferred)?
+    pull_imap_inner(mut db, mut link, login, expect_key, bg_cap, mut result, true, mut deferred)?
 }
 
 priv fn pull_imap_inner(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn, expect_key: str,
-                        mut result: Transfer, track_deferred: bool, mut deferred: Vec<str>)
+                        bg_cap: u64, mut result: Transfer, track_deferred: bool, mut deferred: Vec<str>)
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
-    let ImapListing { place, batch, revisit: raw_revisit, changes: raw_changes, end, reset } =
-        imap_list_and_sync(mut db, mut link, login, expect_key, track_deferred, mut result)?
+    let ImapListing { place, batch, revisit: raw_revisit, changes: raw_changes, end, reset, known_count, known_max_uid } =
+        imap_list_and_sync(mut db, mut link, login, expect_key, track_deferred, bg_cap, mut result)?
     let limit = imap_item_limit(login)
     let size: u64 = 0
-    let ordered = if limit != 0 { pull_imap_newest_first(move raw_changes) } else { move raw_changes }
+    let ordered = if limit != 0 || bg_cap > 0 { pull_imap_newest_first(move raw_changes) } else { move raw_changes }
+    if bg_cap > 0 {
+        ordered = pull_cap_bg_presents(move ordered, known_count, known_max_uid, bg_cap)
+    }
     let (changes, revisit) = if track_deferred && deferred.len() > 0 {
         pull_defer_plan(deferred, move ordered, move raw_revisit)
     } else {

@@ -595,3 +595,107 @@ test "imap_reconcile handles sparse, unsorted, overlapping, inverted, and u32.MA
     assert !imaps_has_uid(imaps_merge_ranges([ImapRange { lo: 0, hi: 3 }]), 0)
     assert imaps_has_uid(imaps_merge_ranges([ImapRange { lo: 0, hi: 3 }]), 1)
 }
+
+test "ImapSync bg_cap honors unchanged modseq, scopes CHANGEDSINCE to known min UID, widens on unchanged modseq, and reconciles small-folder expunges" {
+    // 200 known UIDs (61..260) in a 260-message folder under checkpoint 7:260:50.
+    let known200: Vec<ImapSeen> = []
+    let u: u32 = 61
+    while u <= 260 {
+        known200.push(ImapSeen { uid: u, unread: false, starred: false })
+        u += 1
+    }
+
+    // 1. Capped at 200 with unchanged HIGHESTMODSEQ 50 -> finishes immediately as Unchanged with no UID FETCH.
+    let s1 = ImapSession.new(ImapLimits {}, true)
+    s1.receive(b"* PREAUTH [CAPABILITY IMAP4rev1 CONDSTORE] ready\r\n")?
+    let f1 = ImapSync.new("Archive", "k-arch", "7:260:50", known200)
+    f1.set_bg_cap(200)
+    assert f1.step(mut s1)? is .None
+    let _ = s1.take_output()
+    s1.receive(b"* 260 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 261] ok\r\n* OK [HIGHESTMODSEQ 50] ok\r\nA1 OK [READ-ONLY] EXAMINE completed\r\n")?
+    let .Some(r1) = f1.step(mut s1)? else { assert false; return }
+    assert s1.take_output().len() == 0
+    assert r1.page.changes.len() == 0
+    assert match r1.page.end { .Complete(cp) => cp == "7:260:50", _ => false }
+
+    // 2. Capped at 200 with 2 new arrivals (261, 262, HIGHESTMODSEQ 55) -> fetches 261:* and
+    // CHANGEDSINCE over 61:260 (not 1:260), then settles cleanly without a 1:* relist.
+    let s2 = ImapSession.new(ImapLimits {}, true)
+    s2.receive(b"* PREAUTH [CAPABILITY IMAP4rev1 CONDSTORE] ready\r\n")?
+    let f2 = ImapSync.new("Archive", "k-arch", "7:260:50", known200)
+    f2.set_bg_cap(200)
+    assert f2.step(mut s2)? is .None
+    let _ = s2.take_output()
+    s2.receive(b"* 262 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 263] ok\r\n* OK [HIGHESTMODSEQ 55] ok\r\nA1 OK [READ-ONLY] EXAMINE completed\r\n")?
+    assert f2.step(mut s2)? is .None
+    let cmd_new = std.text.from_utf8_slice(s2.take_output().view_of())?
+    assert cmd_new.contains("UID FETCH 261:*")
+    s2.receive(b"* 261 FETCH (UID 261 FLAGS ())\r\n* 262 FETCH (UID 262 FLAGS (\\Seen))\r\nA2 OK FETCH completed\r\n")?
+    assert f2.step(mut s2)? is .None
+    let cmd_chg = std.text.from_utf8_slice(s2.take_output().view_of())?
+    assert cmd_chg.contains("UID FETCH 61:260") && cmd_chg.contains("CHANGEDSINCE 50")
+    s2.receive(b"A3 OK FETCH completed\r\n")?
+    let .Some(r2) = f2.step(mut s2)? else { assert false; return }
+    assert s2.take_output().len() == 0
+    assert r2.arrived == [261u32, 262]
+    assert match r2.page.end { .Complete(cp) => cp == "7:262:55", _ => false }
+
+    // 3. Widening cap to 1,000 (or 0/All) with unchanged HIGHESTMODSEQ 50 -> does NOT short-circuit
+    // to Unchanged; falls through to a 1:* listing so older UIDs 1..60 can be backfilled.
+    for wide_cap in [1_000u64, 0u64] {
+        let sw = ImapSession.new(ImapLimits {}, true)
+        sw.receive(b"* PREAUTH [CAPABILITY IMAP4rev1 CONDSTORE] ready\r\n")?
+        let fw = ImapSync.new("Archive", "k-arch", "7:260:50", known200)
+        fw.set_bg_cap(wide_cap)
+        assert fw.step(mut sw)? is .None
+        let _ = sw.take_output()
+        sw.receive(b"* 260 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 261] ok\r\n* OK [HIGHESTMODSEQ 50] ok\r\nA1 OK [READ-ONLY] EXAMINE completed\r\n")?
+        assert fw.step(mut sw)? is .None
+        let cmd1 = std.text.from_utf8_slice(sw.take_output().view_of())?
+        assert cmd1.contains("UID FETCH 261:*")
+        sw.receive(b"A2 OK FETCH completed\r\n")?
+        assert fw.step(mut sw)? is .None
+        let cmd_list = std.text.from_utf8_slice(sw.take_output().view_of())?
+        assert cmd_list.contains("UID FETCH 1:*")
+    }
+
+    // 4. Small folder (50 known, 1 expunged -> 49 EXISTS) under bg_cap=200 is NOT capped, so it
+    // falls through to 1:* listing and emits the removal.
+    let known50: Vec<ImapSeen> = []
+    let k: u32 = 1
+    while k <= 50 {
+        known50.push(ImapSeen { uid: k, unread: false, starred: false })
+        k += 1
+    }
+    let se = ImapSession.new(ImapLimits {}, true)
+    se.receive(b"* PREAUTH [CAPABILITY IMAP4rev1 CONDSTORE] ready\r\n")?
+    let fe = ImapSync.new("Small", "k-small", "9:50:10", known50)
+    fe.set_bg_cap(200)
+    assert fe.step(mut se)? is .None
+    let _ = se.take_output()
+    se.receive(b"* 49 EXISTS\r\n* OK [UIDVALIDITY 9] ok\r\n* OK [UIDNEXT 51] ok\r\n* OK [HIGHESTMODSEQ 11] ok\r\nA1 OK [READ-ONLY] EXAMINE completed\r\n")?
+    assert fe.step(mut se)? is .None
+    let _ = se.take_output()
+    se.receive(b"A2 OK FETCH completed\r\n")?
+    assert fe.step(mut se)? is .None
+    let _ = se.take_output()
+    se.receive(b"A3 OK FETCH completed\r\n")?
+    assert fe.step(mut se)? is .None
+    let cmd_relist = std.text.from_utf8_slice(se.take_output().view_of())?
+    assert cmd_relist.contains("UID FETCH 1:*")
+    let list_reply = ""
+    let m: u32 = 1
+    while m <= 49 {
+        list_reply.push("* ${m} FETCH (UID ${m} FLAGS (\\Seen))\r\n")
+        m += 1
+    }
+    list_reply.push("A4 OK FETCH completed\r\n")
+    let list_bytes = std.bytes.of_str(list_reply)
+    se.receive(list_bytes.view_of())?
+    let .Some(re) = fe.step(mut se)? else { assert false; return }
+    let saw_removed_50 = false
+    for ch in re.page.changes {
+        if ch is .Removed(key) && key == imap_key("k-small", 9, 50) { saw_removed_50 = true }
+    }
+    assert saw_removed_50
+}

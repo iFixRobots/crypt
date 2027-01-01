@@ -266,6 +266,12 @@ priv fn server_owner(path: str, demo: bool, auto_online: bool, offline: bool, in
         if commands.len() == 0 && pending_tick {
             pending_tick = false
             if !demo && !offline && sched.enabled && logins.len() > 0 {
+                if autosync_bg_limit_file(path) is .Some(disk_cap) {
+                    if autosync_set_bg_cap(mut sched, disk_cap, wall_ms()) {
+                        if active_pull_is_bg_folder(active) { active_pull_flush_and_drop(mut db, mut active) }
+                        let _ = active_pull_unpark_bg_scope(mut parked, ConflictScope.Global)
+                    }
+                }
                 let now = wall_ms()
                 let _ = idle_drain(idle_ev, mut sched, now)
                 let turn = autosync_tick_interactive(mut db, mut logins, mut sched, profile_dir, now, mut active, mut parked, stop_ch)?

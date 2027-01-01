@@ -164,6 +164,7 @@ fn emit_keys(s: Shell, owner: KeyOwner, mut v: ui.View<Act>) {
             v.key(.Char { ch: 'k' }, chord(), .PaletteOpen)
             v.key(.Escape, bare(), .PrefsClose)
             v.key(.Char { ch: ',' }, chord(), .PrefsClose)
+            if s.typing { v.key(.Enter, bare(), Act.Native { act: NativeAct.BgFolderLimitCommit }) }
         }
         .Contact => {
             v.key(.Escape, bare(), .Contact { act: .Close })

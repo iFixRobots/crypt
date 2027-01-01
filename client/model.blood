@@ -865,6 +865,7 @@ pub struct Prefs {
     /// Native desktop and opt-in parity preferences (native_settings.blood).
     keep_running: bool = false
     auto_sync: bool = true
+    bg_folder_limit: u64 = AUTOSYNC_BG_FOLDER_BACKFILL_CAP
     contact_pictures: bool = false
     gravatar: bool = false
     update_channel: str = "stable"
