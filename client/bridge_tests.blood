@@ -507,3 +507,29 @@ test "read lane runs Agenda past Read/Star writes and blocks it behind Trash (#2
     request(mut s, .Meet { ask: .Agenda { generation: 1, from_ms: 1000, to_ms: 2000 } })
     assert wire_pop_read(mut s) is .None
 }
+
+test "read lane runs DraftRows past Read/Star writes and serializes behind draft mutations" {
+    let s = Shell {}
+    s.dir.loaded = true
+    s.dir.places = [Place { id: "@drafts", name: "Drafts", role: "drafts", unified: true }]
+    s.list.scope = "@drafts"
+    let k1 = Key { account: "a", id: "t1" }
+
+    // DraftRows bypasses pure Read/Star Mail writes.
+    s.net.flying = .Some(Req { kind: .Mail { key: k1.clone(), verb: .Read { on: true }, ticket: 0 } })
+    request(mut s, .DraftRows { account: "" })
+    let .Some(cmd) = wire_pop_read(mut s) else { assert false; return }
+    assert cmd.contains("\"DraftRows\"")
+
+    // DraftRows waits behind SaveDraft and DiscardDraft so read-your-writes holds.
+    s.net.ro_flying = .None
+    s.net.queue.clear()
+    s.net.flying = .Some(Req { kind: .SaveDraft })
+    request(mut s, .DraftRows { account: "" })
+    assert wire_pop_read(mut s) is .None
+
+    s.net.queue.clear()
+    s.net.flying = .Some(Req { kind: .DiscardDraft { id: "d1", revision: 1, quiet: false } })
+    request(mut s, .DraftRows { account: "" })
+    assert wire_pop_read(mut s) is .None
+}

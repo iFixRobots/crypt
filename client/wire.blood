@@ -7,6 +7,7 @@ namespace crypt
 fn wire_epoch(s: Shell, kind: ReqKind) -> u64 {
     match kind {
         .View { .. } | .Search { .. } | .ServerQuery { .. } | .PickSearch { .. } => s.list.epoch
+        .DraftRows { .. } => if list_is_drafts(s) { s.list.epoch } else { 0 }
         .People { .. } => s.draft.people.edit
         .Reader { .. } | .Hydrate { .. } | .Pictures { .. } | .FindHere { .. } => s.reader.epoch
         .Find { ask } => find_epoch(s, ask)
@@ -174,8 +175,11 @@ pub fn list_load(mut s: Shell) {
     s.list.total = 0
     s.list.unread = 0
     rows_set(mut s, [], false)
+    s.list.drafts.clear()
     if s.search.open && s.search.asked != "" {
         request(mut s, .Search { more: false })
+    } else if list_is_drafts(s) {
+        request(mut s, .DraftRows { account: list_drafts_account(s) })
     } else {
         request(mut s, .View { more: false, keep: false })
     }
@@ -226,11 +230,19 @@ pub fn list_switch(mut s: Shell) {
 /// service that changes faster than it answers still shows every answer.
 pub fn list_refresh(mut s: Shell) {
     if s.search.open && s.search.asked != "" { return }
+    if list_is_drafts(s) {
+        request(mut s, .DraftRows { account: list_drafts_account(s) })
+        return
+    }
     request(mut s, .View { more: false, keep: true })
 }
 
 pub fn list_refresh_origin(mut s: Shell, manual: bool, quiet: bool) {
     if s.search.open && s.search.asked != "" { return }
+    if list_is_drafts(s) {
+        request_origin(mut s, .DraftRows { account: list_drafts_account(s) }, manual, quiet)
+        return
+    }
     request_origin(mut s, .View { more: false, keep: true }, manual, quiet)
 }
 
@@ -460,7 +472,9 @@ fn wire_retired(mut s: Shell, r: Req) -> bool {
         return true
     }
     if r.kind is .DraftRows { account } {
-        return !s.palette.open || s.palette.mode != PaletteMode.Drafts || account != s.palette.draft_account
+        let for_palette = s.palette.open && s.palette.mode == PaletteMode.Drafts && account == s.palette.draft_account
+        let for_list = list_is_drafts(s) && account == list_drafts_account(s) && r.epoch == s.list.epoch
+        return !for_palette && !for_list
     }
     if r.kind is .TaskPage { generation, .. } { return !plan_live(s, generation) }
     if r.kind is .Discover { address, account, smtp } {
@@ -596,7 +610,8 @@ pub fn wire_drop_reads(mut s: Shell) {
 
 /// Pure read-only commands eligible for the concurrent read-only SQLite snapshot lane.
 pub fn req_is_snapshot_read(kind: ReqKind) -> bool {
-    kind is .Reader { .. } | .FindHere { .. } | .View { .. } | .Find { ask: .Body { .. } } | .Meet { ask: .Agenda { .. } }
+    kind is .Reader { .. } | .FindHere { .. } | .View { .. } | .Find { ask: .Body { .. } }
+        | .Meet { ask: .Agenda { .. } } | .DraftRows { .. }
 }
 
 /// Whether `kind` may run on the concurrent read-only snapshot lane in `s`'s current state.
@@ -625,7 +640,7 @@ fn wire_write_blocks_read(write: ReqKind, read: ReqKind) -> bool {
     if write is .Mail { key: wk, verb, .. } {
         return match read {
             .Reader { key } | .FindHere { key } | .Find { ask: .Body { key, .. } } => wk.same(key)
-            .Meet { ask: .Agenda { .. } } => !(verb is .Read { .. } | .Star { .. })
+            .Meet { ask: .Agenda { .. } } | .DraftRows { .. } => !(verb is .Read { .. } | .Star { .. })
             _ => true
         }
     }
@@ -648,6 +663,7 @@ fn wire_same_snapshot_kind(a: ReqKind, b: ReqKind) -> bool {
         .Find { ask: .Body { key: ka, message: ma } } =>
             b is .Find { ask: .Body { key: kb, message: mb } } && ka.same(kb) && ma == mb
         .Meet { ask: .Agenda { .. } } => b is .Meet { ask: .Agenda { .. } }
+        .DraftRows { .. } => b is .DraftRows { .. }
         _ => false
     }
 }
@@ -676,7 +692,8 @@ fn wire_pick_read_index(s: Shell) -> Option<u64> {
         if wire_read_blocked_by_writes(s, kind) { continue }
         if s.net.flying is .Some(f) && wire_same_snapshot_kind(f.kind, kind) { continue }
         match kind {
-            .Reader { .. } | .FindHere { .. } | .Find { ask: .Body { .. } } | .Meet { ask: .Agenda { .. } } => return .Some(i)
+            .Reader { .. } | .FindHere { .. } | .Find { ask: .Body { .. } }
+                | .Meet { ask: .Agenda { .. } } | .DraftRows { .. } => return .Some(i)
             .View { .. } => if !(needs_dir && dir_ahead) && first_view is .None { first_view = .Some(i) }
             _ => ()
         }
@@ -741,7 +758,8 @@ fn wire_pick_index(s: Shell, defer_snapshots: bool) -> Option<u64> {
         if deferred && req_is_local_write(kind) { return first }
         if first is .None { first = .Some(i) }
         match kind {
-            .Reader { .. } | .FindHere { .. } | .Hydrate { .. } | .Find { ask: .Body { .. } } | .Meet { ask: .Agenda { .. } } => {
+            .Reader { .. } | .FindHere { .. } | .Hydrate { .. } | .Find { ask: .Body { .. } }
+                | .Meet { ask: .Agenda { .. } } | .DraftRows { .. } => {
                 if s.net.ro_flying is .Some(ro) && wire_conflicts_with_ro(ro.kind, kind) {
                     return first
                 }
@@ -1624,21 +1642,68 @@ fn wire_submission(mut s: Shell, data: std.json.Value) -> bool {
     true
 }
 
+/// Builds standard mail-list `Row` entries (grouped under day headings) from `drafts`.
+pub fn draft_list_rows(drafts: Vec<DraftRow>, c: Clock) -> Vec<Row> {
+    let page: Vec<Row> = []
+    let prev_day = ""
+    for dr in drafts {
+        let day = fmt_day_heading(dr.date_ms, c)
+        if day != prev_day {
+            page.push(Row { kind: RowKind.Heading, label: day.clone() })
+            prev_day = move day
+        }
+        let who = if dr.to.len() > 0 { "To ${dr.to}" } else { "Draft" }
+        let when = if !dr.local { "On the server" } else if dr.on_server { "Synced · ${dr.when}" } else { dr.when.clone() }
+        page.push(Row {
+            kind: RowKind.Thread,
+            key: Key { account: dr.account.clone(), id: dr.id.clone() },
+            who, subject: dr.subject.clone(), preview: dr.preview.clone(),
+            date_ms: dr.date_ms, when, draft: true, messages: 1,
+        })
+    }
+    page
+}
+
 fn wire_drafts(mut s: Shell, data: std.json.Value) {
-    s.palette.drafts.clear()
+    let parsed: Vec<DraftRow> = []
     for i in 0..length(data) {
         let d = wire_at(data, i)
-        if s.palette.draft_account != "" && word(d, "account") != s.palette.draft_account { continue }
         let id = word(d, "id")
         if id == "" { continue }
-        s.palette.drafts.push(DraftRow {
+        let date_ms = wire_signed(d, "date")
+        parsed.push(DraftRow {
             id, account: word(d, "account"), subject: word(d, "subject"), to: wire_addresses(field(d, "to")),
-            preview: word(d, "preview"), when: fmt_list_date(wire_signed(d, "date"), s.clock), local: wire_flag(d, "local"),
+            preview: word(d, "preview"), date_ms, when: fmt_list_date(date_ms, s.clock), local: wire_flag(d, "local"),
             on_server: wire_flag(d, "on_server"), revision: wire_signed(d, "revision"), conversation: word(d, "conversation")
         })
     }
-    s.palette.loading = false
-    palette_refresh(mut s)
+    if s.palette.open && s.palette.mode == PaletteMode.Drafts {
+        s.palette.drafts.clear()
+        for dr in parsed {
+            if s.palette.draft_account != "" && dr.account != s.palette.draft_account { continue }
+            s.palette.drafts.push(dr.clone())
+        }
+        s.palette.loading = false
+        palette_refresh(mut s)
+    }
+    if list_is_drafts(s) {
+        let acct = list_drafts_account(s)
+        s.list.drafts.clear()
+        for dr in parsed {
+            if acct != "" && dr.account != acct { continue }
+            s.list.drafts.push(dr.clone())
+        }
+        let page = draft_list_rows(s.list.drafts, s.clock)
+        rows_set(mut s, move page, s.list.loaded)
+        s.list.total = s.list.drafts.len()
+        s.list.unread = 0
+        s.list.next = ""
+        s.list.loading = false
+        s.list.paging = false
+        s.list.stale = false
+        s.list.loaded = true
+        s.list.fault = ""
+    }
 }
 
 // The outer variant is matched against the request as well as the JSON tag.
@@ -1896,10 +1961,13 @@ fn wire_answer(mut s: Shell, kind: ReqKind, tag: str, data: std.json.Value, manu
             let named = word(data, "id")
             if named != "" && named != s.draft.id { return false }
             wire_saved(mut s, data)
+            if list_is_drafts(s) { list_refresh(mut s) }
         }
         .SendDraft => {
             if tag != "Submission" || !object { return false }
-            return wire_submission(mut s, data)
+            let ok = wire_submission(mut s, data)
+            if ok && list_is_drafts(s) { list_refresh(mut s) }
+            return ok
         }
         .LeaveList { key, message, one_click } => {
             if one_click && tag == "Unsubscribed" {
@@ -1947,6 +2015,7 @@ fn wire_answer(mut s: Shell, kind: ReqKind, tag: str, data: std.json.Value, manu
         .DiscardDraft { id, revision, quiet } => {
             if tag != "Removed" { return false }
             if !quiet { discard_removed(mut s, id, revision) }
+            if list_is_drafts(s) { list_refresh(mut s) }
         }
         .UndoDiscard { id, revision } => {
             return tag == "Draft" && object && discard_restored(mut s, id, revision, data)
@@ -2405,9 +2474,17 @@ fn wire_failed(mut s: Shell, r: Req, err: std.json.Value) {
             said = true
         }
         .DraftRows { .. } => {
-            s.palette.loading = false
-            palette_refresh(mut s)
-            tell = true
+            if s.palette.open && s.palette.mode == PaletteMode.Drafts {
+                s.palette.loading = false
+                palette_refresh(mut s)
+                tell = true
+            }
+            if list_is_drafts(s) {
+                s.list.loading = false
+                s.list.loaded = true
+                s.list.fault = words.clone()
+                said = true
+            }
         }
         .Out { ask } => {
             og_failed(mut s, ask, err)

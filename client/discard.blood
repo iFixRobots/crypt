@@ -180,6 +180,8 @@ fn discard_restored(mut s: Shell, id: str, revision: i64, d: std.json.Value) -> 
         s.draft.last_id = id.clone()
         if s.palette.open && s.palette.mode == PaletteMode.Drafts {
             request(mut s, .DraftRows { account: s.palette.draft_account.clone() })
+        } else if list_is_drafts(s) {
+            list_refresh(mut s)
         } else if !discard_notice_live(mut s) {
             s.say("Draft restored", .Quiet, "Reopen", .Reopen, 5000)
         }

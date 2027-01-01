@@ -2120,3 +2120,106 @@ test "searching inside Trash and Spam preserves scope for local, server, message
     let sc_sp = tm_render(app)
     assert sc_sp.slab.v.decl.find(fid_search()) is .Some(si) && tm_node_text(sc_sp, si.to_u64()) == "Search Spam"
 }
+
+test "Drafts opens in the main list pane instead of a command palette modal, renders rows, opens, and discards" {
+    let s = Shell {}
+    s.dir.loaded = true
+    s.prefs.split = true
+    s.vw = 1280.0
+    s.vh = 800.0
+    s.clock = Clock { now_ms: 1_767_268_800_000, offset_s: 0, hour12: false }
+    s.dir.accounts = [
+        Account { id: "a", name: "Work", address: "a@example.invalid", can_draft: true },
+        Account { id: "b", name: "Home", address: "b@example.invalid", can_draft: true },
+    ]
+    s.dir.places = [
+        Place { id: "@inboxes", name: "Inbox", role: "inbox", unified: true },
+        Place { id: "@drafts", name: "Drafts", role: "drafts", unified: true, total: 2 },
+        Place { id: "a:drafts", account: "a", name: "Drafts", role: "drafts" },
+    ]
+
+    // Picking Drafts navigates the main list pane, never opens the command palette, and highlights Drafts in sidebar.
+    red_place(mut s, 1)
+    assert !s.palette.open
+    assert s.list.scope == "@drafts" && list_is_drafts(s)
+    assert s.net.queue.len() == 1 && s.net.queue[0].kind is .DraftRows { account: "" }
+    let nav = leftnav_list(s)
+    let drafts_lit = false
+    for row in nav.places { if row.id == "@drafts" && row.current { drafts_lit = true } }
+    assert drafts_lit
+
+    // Deliver two drafts (one local, one on-server) and verify list rows + non-hijacking cursor move + open + discard.
+    let .Some(cmd) = wire_pop(mut s) else { assert false; return }
+    assert cmd.contains("\"DraftRows\"")
+    wire_deliver(mut s, "{\"ok\":{\"DraftRows\":[{\"id\":\"d1\",\"account\":\"a\",\"local\":true,\"on_server\":false,\"revision\":3,\"conversation\":null,\"to\":[\"Ana Lima\"],\"subject\":\"Q1 Plan\",\"preview\":\"Looks good\",\"date\":1767268700000},{\"id\":\"srv1\",\"account\":\"b\",\"local\":false,\"on_server\":false,\"revision\":0,\"conversation\":\"t9\",\"to\":[\"Ben\"],\"subject\":\"Server Draft\",\"preview\":\"From phone\",\"date\":1767182400000}]}}")
+    assert s.list.loaded && !s.list.loading
+    assert s.list.drafts.len() == 2 && s.list.total == 2
+    assert s.rows.len() == 4 // Today heading + d1 + Yesterday heading + srv1
+    assert s.rows[0].kind == RowKind.Heading && s.rows[0].label == "Today"
+    assert s.rows[1].kind == RowKind.Thread && s.rows[1].who == "To Ana Lima" && s.rows[1].subject == "Q1 Plan"
+    assert s.rows[2].kind == RowKind.Heading && s.rows[2].label == "Yesterday"
+    assert s.rows[3].kind == RowKind.Thread && s.rows[3].when == "On the server"
+
+    // Arrow movement in split view focuses and moves cursor without hijacking into compose.
+    red_step(mut s, 1)
+    red_step(mut s, 1)
+    assert !s.draft.open && !s.reader.open
+    assert s.cursor_row() == .Some(3)
+
+    // Opening the server draft queues ContinueDraft (never Read/Reader).
+    s.net.queue.clear()
+    red_open(mut s)
+    assert s.draft.open && s.net.queue.len() == 1 && s.net.queue[0].kind is .ContinueDraft { account: "b", entry: "srv1", .. }
+    s.draft = Draft {}
+    s.net.queue.clear()
+
+    // Clicking the local draft row queues GetDraft.
+    red_open_row(mut s, 1)
+    assert s.draft.open && s.net.queue.len() == 1 && s.net.queue[0].kind is .GetDraft { id: "d1" }
+    s.draft = Draft {}
+    s.net.queue.clear()
+
+    // Archive/Star are ignored safely on Drafts; Trash discards the local draft with Undo.
+    red_mail(mut s, .Archive)
+    red_toggle(mut s, true)
+    assert s.net.queue.len() == 0
+    red_mail(mut s, .Trash)
+    assert s.list.drafts.len() == 1
+    assert s.net.queue.len() == 1 && s.net.queue[0].kind is .DiscardDraft { id: "d1", revision: 3, quiet: false }
+
+    // Act.DraftsList also opens the main Drafts list pane instead of PaletteMode.Drafts.
+    red_place(mut s, 0)
+    assert s.list.scope == "@inboxes"
+    let _ = reduce(mut s, Act.DraftsList)
+    assert !s.palette.open && s.list.scope == "@drafts"
+
+    // Per-account Drafts place scopes DraftRows to that account.
+    s.net.queue.clear()
+    red_place(mut s, 2)
+    assert s.list.scope == "a:drafts" && list_drafts_account(s) == "a"
+    assert s.net.queue.len() == 1 && s.net.queue[0].kind is .DraftRows { account: "a" }
+
+    // Render check: Drafts split pane renders empty state and populated preview without palette overlay.
+    let app = TmApp {}
+    app.s.vw = 1280.0
+    app.s.vh = 800.0
+    app.s.dir.loaded = true
+    app.s.prefs.split = true
+    app.s.dir.places = [Place { id: "@drafts", name: "Drafts", role: "drafts", unified: true }]
+    app.s.list.scope = "@drafts"
+    app.s.list.title = "Drafts"
+    app.s.list.loaded = true
+    let empty_sc = tm_render(app)
+    assert tm_has_text(empty_sc, "No drafts")
+
+    app.s.clock = Clock { now_ms: 1_767_225_600_000, offset_s: 0, hour12: false }
+    app.s.list.drafts = [DraftRow {
+        id: "d1", account: "a", subject: "Q1 Plan", to: "Ana Lima", preview: "Looks good",
+        date_ms: 1_767_225_500_000, when: "23:58", local: true, on_server: false, revision: 3,
+    }]
+    let dr_rows = draft_list_rows(app.s.list.drafts, app.s.clock)
+    rows_set(mut app.s, move dr_rows, false)
+    app.s.list.total = 1
+    let full_sc = tm_render(app)
+    assert tm_has_text(full_sc, "Q1 Plan") && tm_has_text(full_sc, "Continue writing") && tm_has_text(full_sc, "Discard draft")
+}

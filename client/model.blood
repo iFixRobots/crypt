@@ -110,6 +110,8 @@ pub struct MailList {
     loaded: bool = false
     /// Why the last load failed, in words for the person; "" when it did not.
     fault: str = ""
+    /// Drafts currently listed in the main list pane when `scope` has role `"drafts"`.
+    drafts: Vec<DraftRow> = []
 }
 
 pub struct Account {
@@ -436,6 +438,7 @@ pub struct DraftRow {
     subject: str = ""
     to: str = ""
     preview: str = ""
+    date_ms: i64 = 0
     when: str = ""
     local: bool = true
     revision: i64 = 0
