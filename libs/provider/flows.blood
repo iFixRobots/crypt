@@ -270,6 +270,10 @@ pub struct ImapSync {
     /// Removals owed for rows of an older UIDVALIDITY.
     voided: Vec<Change> = []
     reset: bool = false
+    /// When nonzero (automatic background folder sync), honor unchanged modseq and settle
+    /// incremental sync without falling back to a full `1:*` listing once `known >= bg_cap`
+    /// while `known < exists`. Zero means unbounded (`All`, Inbox, or user folder opens).
+    bg_cap: u64 = 0
 }
 
 fn imapf_checkpoint(text: str) -> Option<ImapCheckpoint> {
@@ -295,6 +299,26 @@ pub fn ImapSync.new(mailbox: str, key: str, checkpoint: str, known: Vec<ImapSeen
 pub fn ImapSync.set_window(mut f: ImapSync, uids: u32) {
     f.window = if uids == 0 { 1 } else { uids }
     f.pinned = true
+}
+
+pub fn ImapSync.set_bg_cap(mut f: ImapSync, cap: u64) {
+    f.bg_cap = cap
+}
+
+pub fn ImapSync.known_count(f: ImapSync) -> u64 {
+    f.known.len()
+}
+
+pub fn ImapSync.known_max_uid(f: ImapSync) -> u32 {
+    let hi: u32 = 0
+    for row in f.known {
+        if row.uid > hi { hi = row.uid }
+    }
+    hi
+}
+
+fn imapf_capped(f: ImapSync, exists: u32) -> bool {
+    f.bg_cap > 0 && f.known.len() >= f.bg_cap && f.known.len() < exists.to_u64()
 }
 
 /// UIDs per listing command so that one command returns about `IMAP_LIST_WINDOW` rows: the
@@ -392,6 +416,19 @@ fn imapf_sync_settle(mut f: ImapSync, mut s: ImapSession) -> Option<ImapSynced> 
     let .Some(mailbox) = s.mailbox() else { fail .Offline }
     let delta: ImapDelta = imap_reconcile(mailbox, f.known, f.observed)
     if delta.consistent { return .Some(imapf_sync_result(mut f, delta, true)) }
+    if imapf_capped(f, mailbox.exists) {
+        let high: u32 = if delta.checkpoint.high > f.high { delta.checkpoint.high } else { f.high }
+        let modseq: u64 = mailbox.highest_modseq ?? f.since
+        let cp: ImapCheckpoint = ImapCheckpoint { validity: f.epoch.validity, high, modseq }
+        let bounded: ImapDelta = ImapDelta {
+            arrived: move delta.arrived,
+            changed: move delta.changed,
+            removed: move delta.removed,
+            consistent: true,
+            checkpoint: cp,
+        }
+        return .Some(imapf_sync_result(mut f, bounded, true))
+    }
     imapf_sync_list(mut f, mut s)?
     .None
 }
@@ -400,8 +437,16 @@ fn imapf_sync_settle(mut f: ImapSync, mut s: ImapSession) -> Option<ImapSynced> 
 /// a server that cannot answer is listed whole instead.
 fn imapf_sync_changed(mut f: ImapSync, mut s: ImapSession) -> bool fails { ProviderError } {
     if !f.moved || f.high == 0 || f.known.len() == 0 { return false }
+    let lo: u32 = 1
+    if s.mailbox() is .Some(mb) && imapf_capped(f, mb.exists) {
+        let min_uid: u32 = std.u32.MAX
+        for row in f.known {
+            if row.uid > 0 && row.uid < min_uid { min_uid = row.uid }
+        }
+        if min_uid <= f.high { lo = min_uid }
+    }
     let asked: bool = try {
-        s.uid_fetch_flags(f.epoch, [ImapRange { lo: 1, hi: f.high }], f.since)?
+        s.uid_fetch_flags(f.epoch, [ImapRange { lo, hi: f.high }], f.since)?
         true
     } catch {
         ProviderError.Unsupported => false,
@@ -425,6 +470,11 @@ fn imapf_sync_begin(mut f: ImapSync, mut s: ImapSession, mailbox: ImapMailbox) -
     }
     if !f.pinned { f.window = imapf_window(mailbox.exists, f.last) }
     let plan: ImapPlan = imap_plan(f.checkpoint, mailbox, f.known.len())
+    if imapf_capped(f, mailbox.exists) && plan is .Incremental { modseq, .. } {
+        if mailbox.highest_modseq is .Some(m) && m == modseq {
+            plan = .Unchanged
+        }
+    }
     let incremental: bool = false
     match plan {
         .Reset => {

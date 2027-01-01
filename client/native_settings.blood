@@ -19,11 +19,71 @@ pub shareable extern service NativeBg {
     fn contacts_save(name: [u8], email: [u8], phone: [u8], org: [u8]) -> u64 = "blood_crypt_contacts_save"
 }
 
+/// Maximum configurable historical message cap per folder (0 means unlimited / All).
+pub const BG_FOLDER_LIMIT_MAX: u64 = 1_000_000
+
+pub fn bg_folder_limit_clamp(n: u64) -> u64 {
+    if n > BG_FOLDER_LIMIT_MAX { BG_FOLDER_LIMIT_MAX } else { n }
+}
+
+pub fn bg_folder_limit_text(cap: u64) -> str {
+    if cap == 0 { "" } else { "${bg_folder_limit_clamp(cap)}" }
+}
+
+pub fn bg_folder_limit_digits(raw: str) -> str {
+    let out = ""
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b >= '0' && b <= '9' {
+            if out.len() >= 7 { break }
+            out.push_byte(b)
+        }
+    }
+    out
+}
+
+pub fn bg_folder_limit_parse_text(raw: str) -> u64 {
+    let digits = bg_folder_limit_digits(raw)
+    if digits.len() == 0 { return 0 }
+    bg_folder_limit_clamp(std.num.parse_u64(digits) ?? BG_FOLDER_LIMIT_MAX)
+}
+
+pub fn bg_folder_limit_parse_u64(text: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(text)?) } catch { _ => .None }
+}
+
+pub fn bg_folder_limit_from_json(v: std.json.Value) -> Option<u64> {
+    match v {
+        .Number { value } => {
+            let .Some(n) = bg_folder_limit_parse_u64(value.text) else { return .None }
+            .Some(bg_folder_limit_clamp(n))
+        }
+        .Str { value } => {
+            if value == "all" { return .Some(0u64) }
+            let .Some(n) = bg_folder_limit_parse_u64(value) else { return .None }
+            .Some(bg_folder_limit_clamp(n))
+        }
+        _ => .None
+    }
+}
+
+pub fn fid_bg_folder_limit() -> ui.Id {
+    root_id().child("prefs").child("place").child("sheet").child("all")
+        .child("bg-folder-limit").child("row").child("well").child("q")
+}
+
+pub fn on_bg_folder_limit_edit(move change: ui.FieldChange) -> Act {
+    Act.Native { act: NativeAct.BgFolderLimitEdit { change: move change } }
+}
+
 pub enum NativeAct {
     LoginToggle
     LoginOpenSettings
     KeepRunning { on: bool }
     AutoSync { on: bool }
+    BgFolderLimit { cap: u64 }
+    BgFolderLimitEdit { change: ui.FieldChange }
+    BgFolderLimitCommit
     ContactPictures { on: bool }
     Gravatar { on: bool }
     AgentAllowSend { on: bool }
@@ -87,6 +147,10 @@ pub struct NativeState {
     agents_reload_next: bool = false
     prefs_dirty: bool = false
     auto_sync_dirty: bool = false
+    bg_folder_limit_dirty: bool = false
+    bg_limit_field: ui.TextField = ui.TextField {}
+    bg_limit_field_ready: bool = false
+    bg_limit_focused: bool = false
     initial_pulls: Vec<str> = []
     update: UpdateState = UpdateState {}
     update_check_next: bool = false
@@ -118,10 +182,32 @@ pub fn native_init(mut s: Shell, l: Launch, settings_path: str) needs { NativeDe
     if s.online && s.prefs.auto_sync && (l.mode is .Window) {
         s.automatic = true
     }
+    native_bg_limit_sync_field(mut s)
 }
 
-/// Called on `.PrefsOpen`: refreshes login item status and `agents.json` without blocking UI.
+pub fn native_bg_limit_sync_field(mut s: Shell) {
+    s.native.bg_limit_field.set(bg_folder_limit_text(s.prefs.bg_folder_limit))
+    s.native.bg_limit_field_ready = true
+}
+
+pub fn native_prefs_commit_bg_limit(mut s: Shell) {
+    if !s.native.bg_limit_field_ready { return }
+    let want = bg_folder_limit_parse_text(s.native.bg_limit_field.value)
+    let norm = bg_folder_limit_text(want)
+    if s.native.bg_limit_field.value != norm {
+        s.native.bg_limit_field.set(norm)
+    }
+    if want != s.prefs.bg_folder_limit {
+        s.prefs.bg_folder_limit = want
+        s.native.prefs_dirty = true
+        s.native.bg_folder_limit_dirty = true
+    }
+}
+
+/// Called on `.PrefsOpen`: syncs input fields and refreshes login/agents status without blocking UI.
 pub fn native_prefs_opened(mut s: Shell) {
+    native_bg_limit_sync_field(mut s)
+    s.native.bg_limit_focused = false
     if !s.native.live { return }
     s.native.agents_reload_next = true
     if std.os.macos() {
@@ -130,11 +216,19 @@ pub fn native_prefs_opened(mut s: Shell) {
     }
 }
 
+/// Called when Settings closes: commits any edited numeric preference before dismissing.
+pub fn native_prefs_closed(mut s: Shell) {
+    native_prefs_commit_bg_limit(mut s)
+    s.native.bg_limit_focused = false
+}
+
 /// Serializes non-default native preferences into `prefs_encode` (matching `appearance_json`).
 pub fn native_prefs_json(p: Prefs) -> str {
     let out = ""
     if p.keep_running { out.push(",\"keep_running\":true") }
     if !p.auto_sync { out.push(",\"auto_sync\":false") }
+    let cap = bg_folder_limit_clamp(p.bg_folder_limit)
+    if cap != AUTOSYNC_BG_FOLDER_BACKFILL_CAP { out.push(",\"bg_folder_limit\":${cap}") }
     if p.contact_pictures { out.push(",\"contact_pictures\":true") }
     if p.gravatar { out.push(",\"gravatar\":true") }
     if p.update_channel == "dev" { out.push(",\"update_channel\":\"dev\"") }
@@ -145,6 +239,7 @@ pub fn native_prefs_json(p: Prefs) -> str {
 pub fn native_prefs_load(mut p: Prefs, v: std.json.Value) {
     if field(v, "keep_running") is .Bool { value } { p.keep_running = value }
     if field(v, "auto_sync") is .Bool { value } { p.auto_sync = value }
+    if bg_folder_limit_from_json(field(v, "bg_folder_limit")) is .Some(cap) { p.bg_folder_limit = cap }
     if field(v, "contact_pictures") is .Bool { value } { p.contact_pictures = value }
     if field(v, "gravatar") is .Bool { value } { p.gravatar = value }
     let ch = word(v, "update_channel")
@@ -290,11 +385,38 @@ pub fn native_reduce(mut s: Shell, act: NativeAct) {
             s.native.prefs_dirty = true
         }
         .AutoSync { on } => {
+            if !on { native_prefs_commit_bg_limit(mut s) }
             s.prefs.auto_sync = on
             s.automatic = on && (s.online || s.setup.signed.len() != 0)
             s.next_incoming = 0
             s.native.prefs_dirty = true
             s.native.auto_sync_dirty = true
+        }
+        .BgFolderLimit { cap } => {
+            let want = bg_folder_limit_clamp(cap)
+            if s.prefs.bg_folder_limit == want {
+                native_bg_limit_sync_field(mut s)
+                return
+            }
+            s.prefs.bg_folder_limit = want
+            native_bg_limit_sync_field(mut s)
+            s.native.prefs_dirty = true
+            s.native.bg_folder_limit_dirty = true
+        }
+        .BgFolderLimitEdit { change } => {
+            if !s.prefs_open { return }
+            if !s.native.bg_limit_field_ready { native_bg_limit_sync_field(mut s) }
+            if s.native.bg_limit_field.apply_change(change) is .Changed {
+                let clean = bg_folder_limit_digits(s.native.bg_limit_field.value)
+                if clean != s.native.bg_limit_field.value {
+                    s.native.bg_limit_field.set(clean)
+                }
+            }
+        }
+        .BgFolderLimitCommit => {
+            native_prefs_commit_bg_limit(mut s)
+            s.native.bg_limit_focused = false
+            s.blur_next = true
         }
         .ContactPictures { on } => {
             s.prefs.contact_pictures = on
@@ -372,6 +494,12 @@ pub fn native_turn(mut s: Shell, mut sh: ui.Window, ntx: std.sync.Sink<NativeJob
         s.native.keep_running_synced = true
         s.native.keep_running_last = s.prefs.keep_running
     }
+    let bg_focused = s.prefs_open && s.prefs.auto_sync && s.focus == fid_bg_folder_limit()
+    if s.native.bg_limit_focused && !bg_focused {
+        native_prefs_commit_bg_limit(mut s)
+        changed = true
+    }
+    s.native.bg_limit_focused = bg_focused
     if s.native.agent_send_edit is .Some(_) || s.native.agent_manage_edit is .Some(_) {
         let saved = native_agents_save(s)
         s.native.agent_send_edit = .None
@@ -617,6 +745,9 @@ pub fn native_prefs_height(s: Shell, inner: f32) -> f32 {
         h += ns_row_h("Hide to the Dock and menu bar instead of quitting. Command-Q still quits.", inner)
     }
     h += ns_row_h("Checks signed-in accounts in the background while online.", inner)
+    if s.prefs.auto_sync {
+        h += PRF_ROW_H + prf_note_h(inner) + 6.0
+    }
     // Pictures
     h += HEADING_H
     if std.os.macos() {
@@ -630,6 +761,44 @@ pub fn native_prefs_height(s: Shell, inner: f32) -> f32 {
     // Updates
     h += updater_prefs_height(s)
     h
+}
+
+fn ns_bg_limit_dirty(s: Shell) -> bool {
+    s.native.bg_limit_field_ready
+        && bg_folder_limit_parse_text(s.native.bg_limit_field.value) != s.prefs.bg_folder_limit
+}
+
+fn ns_bg_limit_row(s: Shell, k: Look, inner: f32, mut v: ui.View<Act>) {
+    let area = v.open_col("bg-folder-limit", ui.Box { w: .Fill, h: .Fixed(PRF_ROW_H + prf_note_h(inner) + 6.0), gap: 0.0 })
+    let row = v.open_row("row", ui.Box { w: .Fill, h: .Fixed(PRF_ROW_H), gap: 8.0, align: .Center })
+    label(mut v, "name", "Background folder history", font(PT_CONTROL, ui.FACE_REGULAR), k.text)
+    v.spacer("gap", .Fill, .Fixed(1.0))
+    if ns_bg_limit_dirty(s) {
+        let _ = key_button(mut v, "apply", "Apply", 34.0, s, Act.Native { act: NativeAct.BgFolderLimitCommit })
+    }
+    let shown = if s.native.bg_limit_field_ready {
+        s.native.bg_limit_field
+    } else {
+        ui.TextField { value: bg_folder_limit_text(s.prefs.bg_folder_limit) }
+    }
+    let well = v.open_stack("well", ui.Box { w: .Fixed(112.0), h: .Fixed(34.0) })
+    paper.v_style(mut v, well_style(k, k.well_sheet, R_KEY))
+    v.text_field("q", "All", shown,
+        ui.FieldSpec { w: .Fill, h: .Fill, font: .Some(font(PT_CONTROL, ui.FACE_REGULAR)) },
+        on_bg_folder_limit_edit)
+    let fid = v.last_id()
+    let y = (34.0 - LH_CONTROL) / 2.0
+    paper.v_style(mut v, ui.Style {
+        bg: .Some(ui.Color.clear())
+        color: .Some(if shown.value.len() == 0 { k.faint } else { k.text })
+        pad: insets(12.0, y, 12.0, y), radius: R_KEY, focus_for: fid
+    })
+    v.end(move well)
+    v.end(move row)
+    v.text_box("note", "Messages per folder (blank or 0 for all). New mail always syncs.", .Fill, .Hug,
+        v.style(ui.Style { font: font(PT_META, ui.FACE_REGULAR) }))
+    ink(mut v, k.faint)
+    v.end(move area)
 }
 
 pub fn native_prefs(s: Shell, k: Look, inner: f32, mut v: ui.View<Act>) {
@@ -654,6 +823,9 @@ pub fn native_prefs(s: Shell, k: Look, inner: f32, mut v: ui.View<Act>) {
         "Checks signed-in accounts in the background while online.",
         prf_note_h(inner), s.prefs.auto_sync,
         Act.Native { act: NativeAct.AutoSync { on: !s.prefs.auto_sync } }, mut v)
+    if s.prefs.auto_sync {
+        ns_bg_limit_row(s, k, inner, mut v)
+    }
 
     prf_heading(k, "pictures", "Pictures", mut v)
     if std.os.macos() {
@@ -686,6 +858,18 @@ pub fn native_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hi
         let f = s.shelf.files[s.shelf.at]
         pal_offer(mut table, mut hits, query, "Quick Look file", first_words(f.name, 60), "",
             "preview space attachment quicklook", Act.Native { act: NativeAct.QuickLookShelf })
+    }
+    if s.prefs.auto_sync {
+        let lim = s.prefs.bg_folder_limit
+        pal_offer(mut table, mut hits, query, "Background folder history: 200",
+            if lim == AUTOSYNC_BG_FOLDER_BACKFILL_CAP { "Current" } else { "" }, "",
+            "sync imap backfill cap limit folders recent", Act.Native { act: NativeAct.BgFolderLimit { cap: AUTOSYNC_BG_FOLDER_BACKFILL_CAP } })
+        pal_offer(mut table, mut hits, query, "Background folder history: 1,000",
+            if lim == 1_000 { "Current" } else { "" }, "",
+            "sync imap backfill cap limit folders thousand", Act.Native { act: NativeAct.BgFolderLimit { cap: 1_000 } })
+        pal_offer(mut table, mut hits, query, "Background folder history: All",
+            if lim == 0 { "Current" } else { "" }, "",
+            "sync imap backfill cap limit folders all unlimited", Act.Native { act: NativeAct.BgFolderLimit { cap: 0 } })
     }
     pal_offer(mut table, mut hits, query, "Check for updates", "", "",
         "version upgrade release", Act.Native { act: NativeAct.UpdatePress })

@@ -373,3 +373,122 @@ test "Settings Notifications renders Alert actions when alerts are on and update
     }
     assert saw_arch && saw_del && saw_both
 }
+
+test "bg_folder_limit preference defaults to 200, omits default from JSON, and edits cleanly via Settings input" {
+    let p = Prefs {}
+    assert p.bg_folder_limit == 200
+    let encoded_default = prefs_encode(p)
+    assert !encoded_default.contains("bg_folder_limit")
+
+    let s = Shell {}
+    // Repeating current choice is a no-op.
+    let _ = reduce(mut s, Act.Native { act: .BgFolderLimit { cap: 200 } })
+    assert !s.native.prefs_dirty && !s.native.bg_folder_limit_dirty
+
+    let _ = reduce(mut s, Act.Native { act: .BgFolderLimit { cap: 500 } })
+    assert s.prefs.bg_folder_limit == 500 && s.native.prefs_dirty && s.native.bg_folder_limit_dirty
+    let enc_500 = prefs_encode(s.prefs)
+    assert enc_500.contains("\"bg_folder_limit\":500")
+    let dec_500 = Prefs {}
+    prefs_decode_value(mut dec_500, json_value(enc_500))
+    assert dec_500.bg_folder_limit == 500
+
+    let _ = reduce(mut s, Act.Native { act: .BgFolderLimit { cap: 0 } })
+    let enc_all = prefs_encode(s.prefs)
+    assert enc_all.contains("\"bg_folder_limit\":0")
+    let dec_all = Prefs {}
+    prefs_decode_value(mut dec_all, json_value(enc_all))
+    assert dec_all.bg_folder_limit == 0
+
+    let dec_clamp = Prefs {}
+    prefs_decode_value(mut dec_clamp, json_value("{\"bg_folder_limit\":5000000}"))
+    assert dec_clamp.bg_folder_limit == BG_FOLDER_LIMIT_MAX
+
+    let dec_unknown = Prefs {}
+    prefs_decode_value(mut dec_unknown, json_value("{\"bg_folder_limit\":\"bogus\"}"))
+    assert dec_unknown.bg_folder_limit == 200
+
+    // apply_prefs rejects non-integer bg_folder_limit values without mutating s.
+    let bad_s = Shell {}
+    assert !apply_prefs(mut bad_s, "{\"bg_folder_limit\":\"1000\"}")
+    assert !apply_prefs(mut bad_s, "{\"bg_folder_limit\":-5}")
+    assert apply_prefs(mut bad_s, "{\"bg_folder_limit\":750}")
+    assert bad_s.prefs.bg_folder_limit == 750 && bad_s.native.bg_limit_field.value == "750"
+
+    // Digit filtering and deferred commit (typing does not mutate prefs until commit/close).
+    assert bg_folder_limit_digits("a1,2b3c") == "123"
+    assert bg_folder_limit_parse_text("") == 0
+    assert bg_folder_limit_parse_text("00450") == 450
+    let ed = Shell {}
+    let _ = reduce(mut ed, Act.PrefsOpen)
+    assert ed.native.bg_limit_field.value == "200"
+    ed.native.bg_limit_field.set("500")
+    assert ed.prefs.bg_folder_limit == 200 && ns_bg_limit_dirty(ed)
+    let _ = reduce(mut ed, Act.Native { act: .BgFolderLimitCommit })
+    assert ed.prefs.bg_folder_limit == 500 && ed.native.bg_folder_limit_dirty && !ns_bg_limit_dirty(ed)
+
+    // Clearing the field and closing Settings commits 0 (All).
+    ed.native.bg_folder_limit_dirty = false
+    ed.native.bg_limit_field.set("")
+    let _ = reduce(mut ed, Act.PrefsClose)
+    assert !ed.prefs_open && ed.prefs.bg_folder_limit == 0 && ed.native.bg_folder_limit_dirty
+
+    // Settings General renders Background folder history input only when auto_sync is on and updates height.
+    let off = TmApp {}
+    off.s.vw = 900.0
+    off.s.vh = 1100.0
+    off.s.prefs_open = true
+    off.s.prefs.auto_sync = false
+    let h_off = native_prefs_height(off.s, 480.0)
+    let scene_off = tm_render(off)
+    assert !tm_any_text_contains(scene_off, "Background folder history")
+
+    let on = TmApp {}
+    on.s.vw = 900.0
+    on.s.vh = 1100.0
+    on.s.prefs_open = true
+    on.s.prefs.auto_sync = true
+    on.s.prefs.bg_folder_limit = 1_000
+    native_bg_limit_sync_field(mut on.s)
+    let h_on = native_prefs_height(on.s, 480.0)
+    let want_delta = PRF_ROW_H + prf_note_h(480.0) + 6.0
+    assert h_on >= h_off + want_delta - 0.5 && h_on <= h_off + want_delta + 0.5
+    let scene_on = tm_render(on)
+    assert tm_any_text_contains(scene_on, "Background folder history")
+    assert !tt_has_button(scene_on, "Apply")
+    let saw_field = false
+    let field_text = ""
+    for f in scene_on.slab.v.fields {
+        if f.id == fid_bg_folder_limit() && !f.read_only {
+            saw_field = true
+            field_text = tm_node_text(scene_on, f.node.to_u64())
+        }
+    }
+    assert saw_field && field_text == "1000"
+
+    // Editing the input surfaces the inline Apply button without changing row height.
+    on.s.native.bg_limit_field.set("500")
+    let scene_dirty = tm_render(on)
+    assert tt_has_button(scene_dirty, "Apply")
+
+    // Command Palette exposes quick presets when auto_sync is on, none when off.
+    let off_table: Vec<PaletteItem> = []
+    let off_hits: Vec<PalHit> = []
+    native_commands(off.s, "", mut off_table, mut off_hits)
+    for item in off_table {
+        assert !item.title.starts_with("Background folder history:")
+    }
+
+    let on_table: Vec<PaletteItem> = []
+    let on_hits: Vec<PalHit> = []
+    native_commands(on.s, "", mut on_table, mut on_hits)
+    let saw_200 = false
+    let saw_1k = false
+    let saw_all = false
+    for item in on_table {
+        if item.title == "Background folder history: 200" { saw_200 = item.detail == "" }
+        if item.title == "Background folder history: 1,000" { saw_1k = item.detail == "Current" }
+        if item.title == "Background folder history: All" { saw_all = item.detail == "" }
+    }
+    assert saw_200 && saw_1k && saw_all
+}

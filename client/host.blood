@@ -316,6 +316,13 @@ fn pump(mut p: Pump, mut s: Shell, mut w: ui.Scene<Act>, tx: std.sync.Sink<Work>
                     .Err(.Closed) => { pump_fault(mut p, mut s, .Closed); continue }
                 }
             }
+            if s.native.bg_folder_limit_dirty && !faulted {
+                match tx.try_send(Work.SetBgFolderLimit { cap: s.prefs.bg_folder_limit }) {
+                    .Ok(_) => { s.native.bg_folder_limit_dirty = false; continue }
+                    .Err(.Full) => return !blocking
+                    .Err(.Closed) => { pump_fault(mut p, mut s, .Closed); continue }
+                }
+            }
             // An attachment's move that no longer fits the draft as it stands is put away
             // here, unsent, before anything is asked (files.blood).
             if reorder_lapsed(mut s) { w.invalidate(); continue }

@@ -396,6 +396,12 @@ test "ctrl_set_preference preserves un-scrubbed disk keys, rejects unknown keys,
         let ok_act = ctrl_set_preference(tx, evs, cfg, json_value("{\"key\":\"alert_actions\",\"value\":\"both\"}"))
         assert match ok_act { .Done { .. } => true, _ => false }
         assert match ctrl_set_preference(tx, evs, cfg, json_value("{\"key\":\"alert_actions\",\"value\":true}")) { .Invalid { .. } => true, _ => false }
+        assert match ctrl_set_preference(tx, evs, cfg, json_value("{\"key\":\"bg_folder_limit\",\"value\":500}")) { .Done { .. } => true, _ => false }
+        assert match ctrl_set_preference(tx, evs, cfg, json_value("{\"key\":\"bg_folder_limit\",\"value\":0}")) { .Done { .. } => true, _ => false }
+        assert match ctrl_set_preference(tx, evs, cfg, json_value("{\"key\":\"bg_folder_limit\",\"value\":200}")) { .Done { .. } => true, _ => false }
+        assert match ctrl_set_preference(tx, evs, cfg, json_value("{\"key\":\"bg_folder_limit\",\"value\":-1}")) { .Invalid { .. } => true, _ => false }
+        assert match ctrl_set_preference(tx, evs, cfg, json_value("{\"key\":\"bg_folder_limit\",\"value\":1000001}")) { .Invalid { .. } => true, _ => false }
+        assert match ctrl_set_preference(tx, evs, cfg, json_value("{\"key\":\"bg_folder_limit\",\"value\":\"1000\"}")) { .Invalid { .. } => true, _ => false }
         let on_disk = std.sys.Fs.read_text(pfile) ?? ""
         assert on_disk.contains("keep-me") && !on_disk.contains("[hidden]") && on_disk.contains("\"dark\":true")
 

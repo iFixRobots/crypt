@@ -2101,3 +2101,159 @@ test "IMAP RateLimited propagates from folder and inbox stepped pulls with escal
         assert !autosync_bg_skip_gmail_mirror("imap.fastmail.com", all_mail)
     }
 }
+
+priv fn bg_test_present(uid: u32) -> provider.Change {
+    provider.Change.Present { key: provider.imap_key("k-big", 9, uid), thread: "" }
+}
+
+test "background folder history cap defaults to 200, keeps >200 new-arrival bursts, widens immediately, and narrows safely" {
+    // 1. pull_cap_bg_presents unit invariants: initial seed, >200 new burst, widening, and All (0).
+    let ch260: Vec<provider.Change> = []
+    let u: u32 = 260
+    while u >= 1 {
+        ch260.push(bg_test_present(u))
+        if u == 1 { break }
+        u -= 1
+    }
+    let seed200 = pull_cap_bg_presents(move ch260, 0, 0, 200)
+    assert seed200.len() == 200
+    assert match seed200[0] { .Present { key, .. } => key == provider.imap_key("k-big", 9, 260), _ => false }
+    assert match seed200[199] { .Present { key, .. } => key == provider.imap_key("k-big", 9, 61), _ => false }
+
+    // Burst of 250 new arrivals (> known_max_uid=260) on an already-seeded folder keeps ALL 250
+    // new arrivals while still blocking older UIDs (<= 260).
+    let burst: Vec<provider.Change> = []
+    let b_uid: u32 = 510
+    while b_uid >= 261 {
+        burst.push(bg_test_present(b_uid))
+        b_uid -= 1
+    }
+    burst.push(bg_test_present(60))
+    burst.push(bg_test_present(59))
+    let kept_burst = pull_cap_bg_presents(move burst, 200, 260, 200)
+    assert kept_burst.len() == 250
+    assert match kept_burst[0] { .Present { key, .. } => key == provider.imap_key("k-big", 9, 510), _ => false }
+    assert match kept_burst[249] { .Present { key, .. } => key == provider.imap_key("k-big", 9, 261), _ => false }
+
+    // Widening from 200 -> 1,000 keeps 2 new arrivals plus older_budget (800) older UIDs.
+    let wide_in: Vec<provider.Change> = [bg_test_present(262), bg_test_present(261), bg_test_present(60), bg_test_present(59)]
+    let wide_out = pull_cap_bg_presents(move wide_in, 200, 260, 1_000)
+    assert wide_out.len() == 4
+    // Cap 0 (All) disables capping completely.
+    let all_in: Vec<provider.Change> = [bg_test_present(3), bg_test_present(2), bg_test_present(1)]
+    let all_out = pull_cap_bg_presents(move all_in, 200, 260, 0)
+    assert all_out.len() == 3
+
+    // 2. End-to-end scripted IMAP sync of a 260-message folder: caps at 200, widens to 1,000
+    // immediately (even across fresh scheduler/session), backfills only the remaining 60 UIDs,
+    // and narrowing back to 200 never deletes existing local mail.
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, BgWireScripted, BgImapWire } {
+    provide { std.sys.Clock = BgMockClock } {
+        BgWireScript.reset([
+            BgBox { name: "INBOX", attrs: "\\HasNoChildren", validity: 7, count: 1 },
+            BgBox { name: "Folders/big", attrs: "\\HasNoChildren", validity: 9, count: 260 },
+        ])
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let login = bg_seed_imap(mut db, "a")?
+        let logins: Vec<SignIn> = [login]
+        let sched = AutoSync { enabled: true, bg_folder_cap: AUTOSYNC_BG_FOLDER_BACKFILL_CAP, started_ms: wall_ms() }
+        let rx = std.sync.Channel.new<Work>(8)
+        defer { rx.close(); let _ = std.sync.Channel.into_vec(move rx) }
+        let active = ActivePull.None
+        defer active_pull_flush_close(mut db, move active)
+        let parked = ParkedPulls.none()
+        defer parked_pulls_close(move parked)
+
+        // Sync INBOX first.
+        BgWireScript.advance_ms(AUTOSYNC_INITIAL_MS)
+        let pb = active_pull_begin(mut db, mut logins, mut sched, "", wall_ms(), mut active, mut parked, rx)?
+        assert pb.attempted
+        let _ = bg_drive_active(mut db, mut active, mut sched, rx, false)?
+
+        // First slice of Folders/big fetches newest 128 (260..133) and pauses.
+        BgWireScript.advance_ms(AUTOSYNC_FOLDER_RESUME_MS)
+        assert autosync_begin_bg_folder(mut db, mut logins, mut sched, "", wall_ms(), mut active)?
+        assert bg_drive_active(mut db, mut active, mut sched, rx, false)? == .Paused
+        assert active_pull_park(mut active, mut parked) is .None
+        folder_pace_record(mut sched, "a", "Folders/big", .Paused, wall_ms())
+
+        // Resumed slice fetches remaining 72 (132..61) and completes at 200 (not 260).
+        BgWireScript.advance_ms(AUTOSYNC_FOLDER_RESUME_MS)
+        assert active_pull_resume_folder(mut db, mut active, mut parked, wall_ms()) is .Resumed
+        assert bg_drive_active(mut db, mut active, mut sched, rx, false)? == .Done
+        folder_pace_record(mut sched, "a", "Folders/big", .Done, wall_ms())
+        let f_200 = BgWireScript.fetches_for("Folders/big")
+        assert f_200.len() == 200
+        assert f_200[0] == 260 && f_200[199] == 61
+        let big_key = post.sha256_hex("Folders/big")
+        let count_200 = post.get_int(mut db, "SELECT count(*) FROM copies WHERE account='a' AND place=?1", [.Text(big_key.clone())])?
+        assert count_200 == 200
+        assert post.sync_progress(mut db, "a", big_key)?.checkpoint != ""
+
+        // Immediately after completion, Folders/big is paced 30 minutes out and NOT picked.
+        BgWireScript.advance_ms(1_000)
+        assert autosync_pick_folder(mut db, mut logins, mut sched, "", wall_ms())? is .None
+
+        // Widening 200 -> 1,000 makes Folders/big due immediately (and schedules a prompt wake).
+        let now_widen = wall_ms()
+        assert autosync_set_bg_cap(mut sched, 1_000, now_widen)
+        let wake_wide = autosync_next_wake(mut db, logins, sched, 0)?
+        assert wake_wide > 0 && wake_wide < now_widen + AUTOSYNC_FOLDER_INTERVAL_MS
+
+        BgWireScript.clear_log()
+        assert autosync_begin_bg_folder(mut db, mut logins, mut sched, "", wall_ms(), mut active)?
+        assert bg_drive_active(mut db, mut active, mut sched, rx, false)? == .Done
+        folder_pace_record(mut sched, "a", "Folders/big", .Done, wall_ms())
+        let f_wide = BgWireScript.fetches_for("Folders/big")
+        assert f_wide.len() == 60
+        assert f_wide[0] == 60 && f_wide[59] == 1
+        let count_260 = post.get_int(mut db, "SELECT count(*) FROM copies WHERE account='a' AND place=?1", [.Text(big_key.clone())])?
+        assert count_260 == 260
+
+        // Cross-session widening: a fresh AutoSync (empty folder_paces, persisted synced_ms) also
+        // wakes immediately when widened instead of waiting 30 minutes.
+        let fresh = AutoSync { enabled: true, bg_folder_cap: 200, started_ms: wall_ms() }
+        pull_record_ok(mut fresh, "a", "imap", false, false, wall_ms())
+        BgWireScript.advance_ms(AUTOSYNC_FOLDER_RESUME_MS)
+        assert autosync_pick_folder(mut db, mut logins, mut fresh, "", wall_ms())? is .None
+        assert autosync_set_bg_cap(mut fresh, 1_000, wall_ms())
+        assert autosync_pick_folder(mut db, mut logins, mut fresh, "", wall_ms())? is .Some(p) && p.folder == "Folders/big"
+
+        // Narrowing back 1,000 -> 200 preserves all 260 local copies.
+        assert autosync_set_bg_cap(mut sched, 200, wall_ms())
+        let count_after_narrow = post.get_int(mut db, "SELECT count(*) FROM copies WHERE account='a' AND place=?1", [.Text(big_key)])?
+        assert count_after_narrow == 260
+    }
+    }
+
+    // 3. Disk preference loading via autosync_bg_limit_for_path / autosync_bg_limit_file.
+    provide { std.sys.Host } {
+        let dir = mcp_test_dir("bg-limit")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let db_path = "${dir}/mail.sqlite3"
+        let pfile = "${db_path}.json"
+        assert autosync_bg_limit_file(db_path) is .None
+        assert autosync_bg_limit_for_path(db_path) == 200
+
+        assert fs_write_atomic_0600(pfile, "{\"dark\":true}")
+        assert autosync_bg_limit_file(db_path) == .Some(200u64)
+        assert autosync_bg_limit_for_path(db_path) == 200
+
+        assert fs_write_atomic_0600(pfile, "{\"bg_folder_limit\":500}")
+        assert autosync_bg_limit_for_path(db_path) == 500
+
+        assert fs_write_atomic_0600(pfile, "{\"bg_folder_limit\":0}")
+        assert autosync_bg_limit_for_path(db_path) == 0
+
+        assert fs_write_atomic_0600(pfile, "{\"bg_folder_limit\":\"all\"}")
+        assert autosync_bg_limit_for_path(db_path) == 0
+
+        assert fs_write_atomic_0600(pfile, "{\"bg_folder_limit\":-5}")
+        assert autosync_bg_limit_for_path(db_path) == 200
+
+        assert fs_write_atomic_0600(pfile, "{\"bg_folder_limit\":\"bogus\"}")
+        assert autosync_bg_limit_for_path(db_path) == 200
+    }
+}

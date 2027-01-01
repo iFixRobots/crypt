@@ -131,6 +131,8 @@ test "bridge_note_configured resets backoff and nudges only the reading account 
     assert pull_work_cancels_initial(.Command { json: "{\"CheckNow\":null}" }, "a")
     assert pull_work_cancels_initial(.SetAutoSync { on: true }, "a")
     assert !pull_work_cancels_initial(.SetAutoSync { on: false }, "a")
+    assert !pull_work_cancels_initial(.SetBgFolderLimit { cap: 1_000 }, "a")
+    assert pull_work_conflict(.SetBgFolderLimit { cap: 1_000 }) is .None
 }
 
 @derive(Copy, Eq)

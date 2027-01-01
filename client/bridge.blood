@@ -11,6 +11,7 @@ pub enum Work {
     ResumeDraft { owner: str, id: str }
     CheckIncoming
     SetAutoSync { on: bool }
+    SetBgFolderLimit { cap: u64 }
     InitialPull { account: str }
     FolderRead { account: str, folder: str, scope: str = "" }
     MailboxChanges { ask: ChangeRequest }
@@ -1364,6 +1365,17 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                 if bridge_after_step(mut db, logins, mut sched, mut age, mut idle_state, idle_ctl, idle_ev, demo, setup, host, tx, mut due, mut svc_rev, false, true)? is .Closed { break }
                 continue
             }
+            .SetBgFolderLimit { cap } => {
+                if autosync_set_bg_cap(mut sched, cap, wall_ms()) {
+                    let prev_rev = svc_rev
+                    if active_pull_is_bg_folder(active) { active_pull_flush_and_drop(mut db, mut active) }
+                    let _ = active_pull_unpark_bg_scope(mut parked, ConflictScope.Global)
+                    svc_rev = try { post.revision(mut db)? } catch { err => if bridge_is_busy(err.kind) { svc_rev } else { fail err } }
+                    if svc_rev != prev_rev && host != 0 && !emit_mail(tx, host, .Notice { frame: "{\"type\":\"refresh_required\"}" }) { break }
+                    if bridge_after_step(mut db, logins, mut sched, mut age, mut idle_state, idle_ctl, idle_ev, demo, setup, host, tx, mut due, mut svc_rev, false, true)? is .Closed { break }
+                }
+                continue
+            }
             .InitialPull { account } => {
                 if !sched.enabled && !demo && !setup && host != 0 {
                     autosync_nudge(mut sched, account)
@@ -1379,6 +1391,12 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                 let checked = if demo { "{\"ok\":\"Idle\",\"next\":0}" }
                 else {
                     if !sched.enabled && autosync_enabled_for_path(path) { sched.enabled = true }
+                    if autosync_bg_limit_file(path) is .Some(disk_cap) {
+                        if autosync_set_bg_cap(mut sched, disk_cap, wall_ms()) {
+                            if active_pull_is_bg_folder(active) { active_pull_flush_and_drop(mut db, mut active) }
+                            let _ = active_pull_unpark_bg_scope(mut parked, ConflictScope.Global)
+                        }
+                    }
                     folder_yielded_for_inbox = false
                     let nudged_inbox = sched_has_nudged_inbox(sched)
                     let user_checking = active_pull_is_user_folder_checking(active)
@@ -1620,7 +1638,7 @@ priv fn service_loop(endpoint: str, grant: str, rx: std.sync.Channel<Work>, tx: 
             .Ok(.Filters { path }) => {
                 if !emit_mail(tx, host, .Answer { result: rule_filters_file(path) }) { break }
             }
-            .Ok(.SetAutoSync { .. }) | .Ok(.InitialPull { .. }) | .Ok(.ServiceAsk { .. }) => ()
+            .Ok(.SetAutoSync { .. }) | .Ok(.SetBgFolderLimit { .. }) | .Ok(.InitialPull { .. }) | .Ok(.ServiceAsk { .. }) => ()
             .Err(.Closed) => break
             .Err(.Empty) => {
                 if relay.poll(mut link, 12)? is .Some(frame) && host != 0 {

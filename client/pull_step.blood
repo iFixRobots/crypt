@@ -330,7 +330,14 @@ pub fn active_pull_upgrade_folder(mut slot: ActivePull, account: str, folder: st
                     PullTarget.Folder { name, key, scope: scope.clone(), refreshed, restarts, progressed, origin: .User }
                 inbox => inbox
             }
-            active_pull_replace(mut slot, .Imap { account: a, target: move next_target, login, link, phase, stale })
+            let next_phase = match move phase {
+                .Listing { flow, selected, name, stamp, deadline_ns, result, turns, resumed } => {
+                    flow.set_bg_cap(0)
+                    ImapPhase.Listing { flow, selected, name, stamp, deadline_ns, result, turns, resumed }
+                }
+                other => other
+            }
+            active_pull_replace(mut slot, .Imap { account: a, target: move next_target, login, link, phase: move next_phase, stale })
             true
         }
         other => {
@@ -1334,8 +1341,8 @@ fn active_open_imap(mut db: sqlite.Db, login: SignIn, move target: PullTarget, d
     }
     let require_bg = target is .Folder { origin: .Background, .. }
     let result = Transfer {}
-    let ImapListing { place, batch, revisit: raw_revisit, changes: raw_changes, end, reset } =
-        imap_list_and_sync(mut db, mut link, login, expect_key, require_bg, mut result)?
+    let ImapListing { place, batch, revisit: raw_revisit, changes: raw_changes, end, reset, .. } =
+        imap_list_and_sync(mut db, mut link, login, expect_key, require_bg, 0, mut result)?
     if raw_changes.len() == 0 && raw_revisit.len() == 0 {
         batch.end = move end
         pull_items(mut db, batch, mut result)?
@@ -1678,7 +1685,8 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                 if link.prepare_step(mut flow, deadline_ns)? is .Some(_) {
                     let result = Transfer {}
                     let require_bg = target is .Folder { origin: .Background, .. }
-                    let (selected, name, sync_flow) = imap_prepare_sync(mut db, link, login, expect_key, require_bg, mut result)?
+                    let bg_cap: u64 = if require_bg { sched.bg_folder_cap } else { 0 }
+                    let (selected, name, sync_flow) = imap_prepare_sync(mut db, link, login, expect_key, require_bg, bg_cap, mut result)?
                     let stamp = stream_stamp_read(mut db, account, selected)?
                     .Ok(.Some((selected, name, move stamp, move sync_flow, move result)))
                 } else {
@@ -1746,8 +1754,12 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
             }
             match move stepped {
                 .Ok(.Some(listing)) => {
-                    let ImapListing { place, batch, revisit, changes: raw_changes, end, reset } = move listing
-                    if raw_changes.len() == 0 && revisit.len() == 0 {
+                    let ImapListing { place, batch, revisit, changes: raw_changes, end, reset, .. } = move listing
+                    let ordered = pull_imap_newest_first(move raw_changes)
+                    if target is .Folder { origin: .Background, .. } && sched.bg_folder_cap > 0 {
+                        ordered = pull_cap_bg_presents(move ordered, flow.known_count(), flow.known_max_uid(), sched.bg_folder_cap)
+                    }
+                    if ordered.len() == 0 && revisit.len() == 0 {
                         let save_ok = try {
                             batch.end = move end
                             pull_items(mut db, batch, mut result)?
@@ -1771,7 +1783,6 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                         }
                         return PullStep { committed: save_ok, done: true, folder_end }
                     }
-                    let ordered = pull_imap_newest_first(move raw_changes)
                     let def: Vec<str> = match target {
                         .Inbox { .. } => pull_deferred_keys(sched, account)
                         .Folder { name: fname, origin: .Background, .. } => folder_deferred_keys(sched, account, fname)

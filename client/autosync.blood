@@ -128,6 +128,8 @@ pub struct AccountPace {
 
 pub struct AutoSync {
     enabled: bool = true
+    bg_folder_cap: u64 = AUTOSYNC_BG_FOLDER_BACKFILL_CAP
+    bg_cap_widened_ms: u64 = 0
     interval_ms: u64 = AUTOSYNC_INTERVAL_MS
     started_ms: u64 = 0
     cursor: u64 = 0
@@ -180,10 +182,56 @@ pub fn autosync_enabled_for_path(db_path: str) -> bool needs { std.sys.Fs } {
     false
 }
 
-/// Create a fresh scheduler seeded with the profile's `auto_sync` preference and startup time.
+/// Read `bg_folder_limit` when `<db_path>.json` exists and is readable JSON; returns `.None`
+/// for in-memory profiles or when no settings file exists yet.
+pub fn autosync_bg_limit_file(db_path: str) -> Option<u64> needs { std.sys.Fs } {
+    if db_path == "" || db_path == ":memory:" { return .None }
+    let prefs_path = "${db_path}.json"
+    let raw = try {
+        let st = std.sys.Fs.stat(prefs_path)?
+        if !(st.kind is .File) || st.len > 8_388_608 { return .None }
+        std.sys.Fs.read_text(prefs_path)?
+    } catch { _ => return .None }
+    let v = std.json.decode_value_bytes(raw, 16) ?? std.json.Value.Null
+    if !(v is .Object { .. }) { return .None }
+    if bg_folder_limit_from_json(field(v, "bg_folder_limit")) is .Some(cap) {
+        return .Some(cap)
+    }
+    .Some(AUTOSYNC_BG_FOLDER_BACKFILL_CAP)
+}
+
+/// Read `bg_folder_limit` directly from the profile's settings file (`<db_path>.json`).
+/// Returns `AUTOSYNC_BG_FOLDER_BACKFILL_CAP` (200) when absent, unknown, or unreadable.
+pub fn autosync_bg_limit_for_path(db_path: str) -> u64 needs { std.sys.Fs } {
+    autosync_bg_limit_file(db_path) ?? AUTOSYNC_BG_FOLDER_BACKFILL_CAP
+}
+
+/// Update the live background folder history cap. Returns `true` when the cap changed;
+/// widening (`200 -> 1,000` or `-> All`) marks non-failing folders due at `now_ms` (and records
+/// `bg_cap_widened_ms` for folders last synced in earlier sessions) so they backfill promptly
+/// instead of waiting 30 minutes.
+pub fn autosync_set_bg_cap(mut sched: AutoSync, cap: u64, now_ms: u64) -> bool {
+    let prev = sched.bg_folder_cap
+    if prev == cap { return false }
+    sched.bg_folder_cap = cap
+    let widened = cap == 0 || (prev > 0 && cap > prev)
+    if widened {
+        let mark = if now_ms == 0 { 1u64 } else { now_ms }
+        sched.bg_cap_widened_ms = mark
+        for i in 0..sched.folder_paces.len() {
+            if sched.folder_paces[i].failures == 0 && sched.folder_paces[i].next_ms > mark {
+                sched.folder_paces[i].next_ms = mark
+            }
+        }
+    }
+    true
+}
+
+/// Create a fresh scheduler seeded with the profile's `auto_sync` and `bg_folder_limit` preferences.
 pub fn autosync_start(db_path: str, now_ms: u64) -> AutoSync needs { std.sys.Fs } {
     AutoSync {
         enabled: autosync_enabled_for_path(db_path),
+        bg_folder_cap: autosync_bg_limit_for_path(db_path),
         interval_ms: AUTOSYNC_INTERVAL_MS,
         started_ms: now_ms,
     }
@@ -470,6 +518,7 @@ struct AutoRequestReply {
 /// waiting for the old wall time to catch up.
 pub fn autosync_rebase_clock(mut sched: AutoSync, now_ms: u64) {
     if sched.started_ms > now_ms { sched.started_ms = now_ms }
+    if sched.bg_cap_widened_ms > now_ms { sched.bg_cap_widened_ms = now_ms }
     let max_hold_ms = PULL_RETRY_AFTER_MAX_SECS * 1000
     let max_sync_wait = std.num.max<u64>(
         std.num.max<u64>(sched.interval_ms, AUTOSYNC_IDLE_FALLBACK_MS),
@@ -1659,6 +1708,9 @@ priv fn folder_due_at(sched: AutoSync, account: str, f: post.ImapSyncFolder,
     let inbox_base = std.num.min<u64>(inbox_last_sync_ms, now_ms)
     let after_inbox = inbox_base + AUTOSYNC_FOLDER_RESUME_MS
     if f.synced && f.synced_ms > 0 {
+        if sched.bg_cap_widened_ms > 0 && f.synced_ms <= sched.bg_cap_widened_ms {
+            return (after_inbox, 0u64)
+        }
         if f.synced_ms > now_ms {
             // Persisted `synced_ms` is in the future after a backward clock jump; anchor to the
             // fixed session start (rebased on backward jumps) so the deadline never slides forward.
@@ -1873,7 +1925,7 @@ priv fn autosync_folder_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sche
                 let link = provider.imap_open(server, auth, autosync_wire_limits(), provider.ImapLimits {})?
                 defer provider.ImapLink.close_now(move link)
                 let result = Transfer {}
-                pull_imap_deferred(mut db, mut link, login, key, mut result, mut deferred)?
+                pull_imap_deferred(mut db, mut link, login, key, sched.bg_folder_cap, mut result, mut deferred)?
                 if result.complete { FolderSyncOutcome.Done } else { FolderSyncOutcome.Paused }
             }
         }
