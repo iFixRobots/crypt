@@ -567,9 +567,8 @@ test "read lane runs Files and Look past Read/Star writes and serializes behind 
 test "read lane runs DraftRows past Read/Star writes and serializes behind draft mutations (#258)" {
     let s = Shell {}
     s.dir.loaded = true
-    s.palette.open = true
-    s.palette.mode = PaletteMode.Drafts
-    s.palette.draft_account = ""
+    s.dir.places = [Place { id: "@drafts", name: "Drafts", role: "drafts", unified: true }]
+    s.list.scope = "@drafts"
     let k1 = Key { account: "a", id: "t1" }
 
     // DraftRows bypasses pure Read/Star Mail writes.

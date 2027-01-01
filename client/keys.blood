@@ -341,6 +341,10 @@ fn emit_root_keys(s: Shell, mut v: ui.View<Act>) {
     if welcome_showing(s) { fixed(mut b, mut v, .Enter, bare(), .Welcome { act: WelcomeAct.Start }) }
     // Return opens from the list and replies to all while reading, as in the Rust app.
     fixed(mut b, mut v, .Enter, bare(), if s.reader.open && !metrics(s).split { Act.ReplyAll } else { Act.Open })
+    if list_is_drafts(s) {
+        fixed(mut b, mut v, .Backspace, chord(), .Trash)
+        fixed(mut b, mut v, .Delete, chord(), .Trash)
+    }
     // Picking (docs/style.md): Shift-J and Shift-K run a range, Cmd-A picks all. Escape (Back)
     // lets the picks go. X, L, V and Y are the keymap's.
     fixed_letter(mut b, mut v, 'J', .PickDown)

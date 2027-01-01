@@ -31,11 +31,60 @@ fn red_read(mut s: Shell, key: Key, title: str) {
     request(mut s, .Reader { key: key.clone() })
 }
 
+fn draft_list_find(s: Shell, key: Key) -> Option<u64> {
+    for i in 0..s.list.drafts.len() {
+        if s.list.drafts[i].account == key.account && s.list.drafts[i].id == key.id { return .Some(i) }
+    }
+    .None
+}
+
+fn draft_list_open_key(mut s: Shell, key: Key) {
+    let .Some(idx) = draft_list_find(s, key) else { return }
+    let row = s.list.drafts[idx].clone()
+    if !row.local {
+        continue_row(mut s, row)
+        return
+    }
+    red_get(mut s, row.id)
+}
+
+fn draft_list_discard(mut s: Shell) {
+    let .Some(ci) = s.cursor_row() else { return }
+    let key = s.rows[ci].key.clone()
+    let .Some(idx) = draft_list_find(s, key) else { return }
+    let row = s.list.drafts[idx].clone()
+    if !row.local || row.id.len() == 0 {
+        s.say("Open this draft first to discard it.", .Quiet, "", .Nothing, 3500)
+        return
+    }
+    if s.draft.open && s.draft.id == row.id {
+        red_discard(mut s)
+        return
+    }
+    let _ = s.list.drafts.remove(idx) ?? DraftRow {}
+    let page = draft_list_rows(s.list.drafts, s.clock)
+    rows_set(mut s, move page, true)
+    s.list.total = s.list.drafts.len()
+    if s.draft.last_id == row.id { s.draft.last_id = "" }
+    s.discard = DiscardHold {
+        ticket: s.next_ticket, at_ms: s.clock.now_ms
+        editor: Draft { id: row.id.clone(), account: row.account.clone(), revision: row.revision }
+        from_list: true
+    }
+    s.next_ticket += 1
+    request(mut s, .DiscardDraft { id: row.id, revision: row.revision, quiet: false })
+    s.say("Draft discarded", .Quiet, "Undo", .UndoDiscard, DISCARD_NOTICE_MS)
+}
+
 fn red_open(mut s: Shell) {
     if s.list.stale { return }
     let .Some(i) = s.cursor_row() else { return }
     let key = s.rows[i].key.clone()
     if key.none() { return }
+    if list_is_drafts(s) {
+        draft_list_open_key(mut s, key)
+        return
+    }
     let title = s.rows[i].subject.clone()
     red_read(mut s, key, title)
 }
@@ -45,6 +94,11 @@ fn red_open_row(mut s: Shell, row: u64) {
     if row >= s.rows.len() || s.rows[row].kind != RowKind.Thread { return }
     s.feed.focused = false
     s.feed.pointed = false
+    if list_is_drafts(s) {
+        let _ = feed_goto(mut s, row)
+        draft_list_open_key(mut s, s.rows[row].key.clone())
+        return
+    }
     if s.picking() {
         let _ = feed_point(mut s, row)
         let _ = picks_toggle(mut s, row)
@@ -107,7 +161,7 @@ fn red_more(mut s: Shell) {
 /// or beside it), and the list asks for its next page ahead of its end.
 fn red_moved(mut s: Shell, moved: bool) {
     if moved { s.jump.round += 1 }
-    if moved && (s.reader.open || metrics(s).split) { red_open(mut s) }
+    if moved && !list_is_drafts(s) && (s.reader.open || metrics(s).split) { red_open(mut s) }
     if feed_wants_more(s) { red_more(mut s) }
 }
 
@@ -142,12 +196,6 @@ fn red_place(mut s: Shell, index: u64) {
     s.nav.folder_customize = false
     s.nav.folder_more = false
     s.prefs_open = false
-    if s.dir.places[index].role == "drafts" {
-        s.folders_open = false
-        s.palette.draft_account = s.dir.places[index].account.clone()
-        red_palette(mut s, .Drafts)
-        return
-    }
     // The sidebar keeps its rows where they are for a label picked from every account's (leftnav.blood).
     leftnav_going(mut s, index)
     s.list.scope = s.dir.places[index].id.clone()
@@ -470,6 +518,10 @@ priv fn red_newer_key(s: Shell, at: u64) -> Key {
 }
 
 fn red_mail(mut s: Shell, verb: Verb) {
+    if list_is_drafts(s) {
+        if verb is .Trash { draft_list_discard(mut s) }
+        return
+    }
     // Picked conversations are acted on together, as one action (triage_acts.blood).
     if s.picking() {
         triage_mail(mut s, verb)
@@ -513,6 +565,7 @@ fn red_mail(mut s: Shell, verb: Verb) {
 }
 
 fn red_toggle(mut s: Shell, star: bool) {
+    if list_is_drafts(s) { return }
     if s.picking() {
         triage_toggle(mut s, star)
         return
@@ -979,6 +1032,7 @@ fn red_put_away(mut s: Shell, tell: bool) {
         s.draft.last_id = s.draft.id.clone()
         if tell { s.say("Draft saved", .Quiet, "Reopen", .Reopen, 5000) }
     }
+    if list_is_drafts(s) { list_refresh(mut s) }
 }
 
 /// A draft begun here that nobody typed into is not a draft: it leaves the service quietly.
@@ -991,6 +1045,7 @@ fn red_drop(mut s: Shell) {
     if id != "" { request(mut s, .DiscardDraft { id, revision, quiet: true }) }
     // Put away already (its answer came after): the keys are wherever the person took them since.
     if shown { red_blur(mut s) }
+    if list_is_drafts(s) { list_refresh(mut s) }
 }
 
 fn red_close(mut s: Shell) {
@@ -1399,9 +1454,29 @@ pub fn reduce(mut s: Shell, act: Act) -> Cmd<Act> {
         .DraftReopen => red_reopen(mut s)
         .DraftOpen { index } => red_draft_open(mut s, index)
         .DraftsList => {
-            s.folders_open = false
-            s.palette.draft_account = ""
-            red_palette(mut s, .Drafts)
+            if s.place_of("@drafts") is .Some(di) {
+                red_place(mut s, di)
+            } else {
+                let picked: Option<u64> = .None
+                for i in 0..s.dir.places.len() {
+                    if s.dir.places[i].role == "drafts" { picked = .Some(i); break }
+                }
+                if picked is .Some(di) {
+                    red_place(mut s, di)
+                } else {
+                    s.folders_open = false
+                    s.prefs_open = false
+                    s.list.scope = "@drafts"
+                    s.list.title = "Drafts"
+                    s.list.tab = ""
+                    s.list.own = ""
+                    s.list.tabs.clear()
+                    s.search = Search {}
+                    red_leave(mut s)
+                    red_blur(mut s)
+                    list_load(mut s)
+                }
+            }
         }
         .UndoSend => red_undo_send(mut s)
 

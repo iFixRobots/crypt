@@ -126,8 +126,20 @@ fn list_scope_role(s: Shell) -> str {
     if s.place_of(s.list.scope) is .Some(i) { return s.dir.places[i].role.clone() }
     if s.list.scope == "@inboxes" { return "inbox" }
     if s.list.scope == "@starred" { return "flagged" }
+    if s.list.scope == "@drafts" { return "drafts" }
     if s.list.scope == "@trash" { return "trash" }
     if s.list.scope == "@junk" { return "junk" }
+    ""
+}
+
+/// True while the main list pane is showing Drafts (`@drafts` or `<account>:drafts`) outside search.
+pub fn list_is_drafts(s: Shell) -> bool { !triage_searching(s) && list_scope_role(s) == "drafts" }
+
+/// Account filter for `DraftRows` when `list_is_drafts(s)` is true (`""` for unified `@drafts`).
+pub fn list_drafts_account(s: Shell) -> str {
+    if s.place_of(s.list.scope) is .Some(i) && !s.dir.places[i].unified {
+        return s.dir.places[i].account.clone()
+    }
     ""
 }
 

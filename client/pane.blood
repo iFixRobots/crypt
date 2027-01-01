@@ -437,6 +437,8 @@ fn pane_split(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
     }
     if s.reader.open {
         draw_reader(s, m, mut v)
+    } else if list_is_drafts(s) {
+        pane_draft_preview(mut v, s, k, m)
     } else {
         paper.v_pad(mut v, insets(24.0, 0.0, 24.0, m.tray.h * 0.12))
         v.spacer("over", .Fill, .Fill)
@@ -445,6 +447,48 @@ fn pane_split(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
     }
     v.end(move reading)
     v.end(move split)
+}
+
+/// Right-hand split preview for the highlighted draft in Drafts, with quick Continue / Discard actions.
+fn pane_draft_preview(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
+    let found: Option<DraftRow> = .None
+    if s.cursor_row() is .Some(ci) {
+        if draft_list_find(s, s.rows[ci].key) is .Some(di) {
+            found = .Some(s.list.drafts[di].clone())
+        }
+    }
+    let .Some(dr) = move found else {
+        paper.v_pad(mut v, insets(24.0, 0.0, 24.0, m.tray.h * 0.12))
+        v.spacer("over", .Fill, .Fill)
+        let msg = if s.list.drafts.len() == 0 { "No drafts" } else { "Select a draft to continue writing" }
+        pane_words(mut v, "none", msg, PT_CONTROL, ui.FACE_REGULAR, k.faint)
+        v.spacer("under", .Fill, .Fill)
+        return
+    }
+    let body = v.open_col("draft_preview", ui.Box { w: .Fill, h: .Fill, gap: 12.0 })
+    paper.v_pad(mut v, insets(32.0, 28.0, 32.0, 28.0))
+    let subject = if dr.subject.len() > 0 { dr.subject.clone() } else { "(No subject)" }
+    line(mut v, "subject", subject, .Fill, 26.0, font(20.0, ui.FACE_SEMIBOLD), k.text)
+    let to_line = if dr.to.len() > 0 { "To: ${dr.to}" } else { "No recipients" }
+    let meta = if !dr.local { "${to_line} · On the server" }
+        else if dr.on_server { "${to_line} · Synced · ${dr.when}" }
+        else if dr.when != "" { "${to_line} · ${dr.when}" }
+        else { to_line }
+    line(mut v, "meta", meta, .Fill, PANE_META_LH, font(PT_META, ui.FACE_REGULAR), k.muted)
+    rule(mut v, "rule", k.hair)
+    let text = if dr.preview.len() > 0 { dr.preview.clone() } else { "Empty draft" }
+    v.text_box("preview", text, .Fill, .Hug, v.style(ui.Style { font: font(PT_CONTROL, ui.FACE_REGULAR) }))
+    ink(mut v, if dr.preview.len() > 0 { k.body } else { k.faint })
+    v.spacer("gap", .Fill, .Fixed(8.0))
+    let acts = v.open_row("acts", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center })
+    let _ = key_button_caps(mut v, "open", "Continue writing", 32.0, 12.0, "↩", s, Act.Open)
+    if dr.local {
+        let _ = key_button_caps(mut v, "discard", "Discard draft", 32.0, 12.0, "⌘ ⌫", s, Act.Trash)
+    }
+    v.spacer("end", .Fill, .Fixed(1.0))
+    v.end(move acts)
+    v.spacer("rest", .Fill, .Fill)
+    v.end(move body)
 }
 
 /// The list's pane: the rows' viewport (exactly `metrics(s).list`), and over it the one quiet
@@ -797,6 +841,8 @@ fn pane_state(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
             v.spacer("air", .Fill, .Fixed(6.0))
             pane_words(mut v, "day", fmt_today(s.clock), PT_CONTROL, ui.FACE_REGULAR, k.faint)
         }
+    } else if list_is_drafts(s) {
+        pane_words(mut v, "words", "No drafts", PT_CONTROL, ui.FACE_REGULAR, k.muted)
     } else {
         pane_words(mut v, "words", "Nothing here", PT_CONTROL, ui.FACE_REGULAR, k.muted)
     }

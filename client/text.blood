@@ -179,6 +179,18 @@ pub fn fmt_today(c: Clock) -> str {
     "$wd ${now.day} $mon"
 }
 
+/// Day/month section heading for local list rows (`Drafts`), matching the mail list buckets.
+pub fn fmt_day_heading(ms: i64, c: Clock) -> str {
+    let d = txt_civil(ms, c.offset_s)
+    let now = txt_civil(txt_clamp_now_ms(c.now_ms), c.offset_s)
+    if d.days >= now.days { return "Today" }
+    if d.days == now.days - 1 { return "Yesterday" }
+    if d.days >= now.days - 6 { return "This week" }
+    if d.year == now.year && d.month == now.month { return "This month" }
+    let mon = txt_month_long(d.month)
+    if d.year == now.year { mon } else { "$mon ${d.year}" }
+}
+
 fn txt_fmt_scaled(bytes: u64, unit: u64, suffix: str) -> str {
     let ten_units = unit * 10
     if bytes < ten_units {
