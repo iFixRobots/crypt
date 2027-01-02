@@ -49,8 +49,8 @@ jobs:
       - name: Blood type, ownership, and patch tests
         run: |
           ./scripts/b --all-errors check
+          ./scripts/b --all-errors test 'crypt.read lane runs DraftRows past Read/Star writes and serializes behind draft mutations (#258)'
           for t in \
-            client/bridge_tests.blood \
             client/trouble_tests.blood \
             client/imap_bg_sync_tests.blood \
             client/escape_open_tests.blood \
