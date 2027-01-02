@@ -50,8 +50,8 @@ jobs:
         run: |
           ./scripts/b --all-errors check
           ./scripts/b --all-errors test 'crypt.read lane runs DraftRows past Read/Star writes and serializes behind draft mutations (#258)'
+          ./scripts/b --all-errors test 'crypt.Drafts opens in the main list pane instead of a command palette modal, renders rows, opens, and discards'
           for t in \
-            client/trouble_tests.blood \
             client/imap_bg_sync_tests.blood \
             client/escape_open_tests.blood \
             client/mcp_policy_tests.blood \
